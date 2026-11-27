@@ -8,7 +8,7 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
-## [Unreleased]
+## [0.27.1] — 2026-11-27
 
 ### Changed
 - rmcp 3.9 (from 3.8). The stdio transport's "Invalid request" reply to a malformed message

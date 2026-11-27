@@ -1062,7 +1062,7 @@ Each silent case is turned into a refusal:
 
 Pull-request labels and milestones are left out: both forges take them as ids there, not names.
 
-### Unreleased — rmcp 3.9
+### v0.27.1 — rmcp 3.9
 
 **rmcp 3.8 to 3.9.** One change reaches this server. On stdio, a message that parses as JSON
 but is not valid JSON-RPC is answered with "Invalid request". rmcp used to write that reply
@@ -1081,7 +1081,7 @@ other server-side changes leave this server as it was:
 
 The rest is authorization, Streamable HTTP and client fixes.
 
-### Unreleased — rmcp 3.12, without chrono
+### v0.27.1 — rmcp 3.12, without chrono
 
 **rmcp 3.9 to 3.12.** The reason for this update is chrono, which RustSec flags as unmaintained
 (RUSTSEC-2026-0543). It came in only through rmcp and through schemars' `chrono04` feature,
