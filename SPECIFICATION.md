@@ -1081,6 +1081,33 @@ other server-side changes leave this server as it was:
 
 The rest is authorization, Streamable HTTP and client fixes.
 
+### Unreleased — rmcp 3.12, without chrono
+
+**rmcp 3.9 to 3.12.** The reason for this update is chrono, which RustSec flags as unmaintained
+(RUSTSEC-2026-0543). It came in only through rmcp and through schemars' `chrono04` feature,
+which rmcp turned on; nothing in this crate uses it. rmcp 3.12 (PR #1474) moves its own
+timestamps to jiff and puts chrono behind a default feature, `chrono`. That feature only
+provides `Annotations::for_resource` and `Annotations::with_timestamp`, which this server does
+not call. rmcp is therefore declared with `default-features = false` and the three features this
+server uses: `server`, `macros` and `transport-io`. The other default it drops, `base64`, is
+not needed: file bodies are decoded with the crate's own `base64` dependency. `cargo tree -i
+chrono` now finds nothing. Turning on any rmcp `auth*` feature would bring chrono back through
+oauth2.
+
+One change is visible on the wire. `tool_list_result` sets the SEP-2549 cache hints `ttlMs`
+and `cacheScope`. 3.12 (PR #1470) strips them from replies to a peer that negotiated a version
+before `2026-07-28`, which never defined them. A `2026-07-28` peer still gets
+`ttlMs: 300000` and `cacheScope: public`. The 59 tool definitions are identical
+on both versions, so the macro change to doc-comment descriptions (PR #1485) affects none
+of them. The other changes leave this server as it was:
+
+- **Methods for capabilities the server does not advertise are rejected by default** (PR
+  #1446). This server advertises only `tools` and implements nothing else.
+- **Tool output that is not a JSON object is omitted for legacy peers** (PR #1340). No tool here
+  returns structured output; every result is text content.
+
+The rest is authorization, Streamable HTTP, Skills and client fixes.
+
 ## Error handling
 
 `ApiError`s map to MCP errors in `mcp_core::to_mcp`, keyed off `ApiError::is_caller_error`:

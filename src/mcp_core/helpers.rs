@@ -93,6 +93,7 @@ pub fn tool_list_result(mut tools: Vec<Tool>) -> ListToolsResult {
         tools,
         meta: None,
         next_cursor: None,
+        // rmcp (since 3.12) also strips both cache hints for a pre-2026-07-28 peer.
         ttl_ms: Some(TOOL_LIST_TTL_MS),
         cache_scope: Some(CacheScope::Public),
     }
