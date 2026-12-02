@@ -880,7 +880,7 @@ impl Forge {
 
     /// `POST /repos/{owner}/{repo}/releases/{id}/assets?name=…` — attach a file to a release.
     ///
-    /// The one multipart endpoint this server speaks: the file goes in an `attachment` form
+    /// The file goes in an `attachment` form
     /// part and the published filename in the `name` query parameter. Forgejo keeps same-named
     /// assets side by side rather than replacing, so a caller re-running a release should delete
     /// the old one first via [`Forge::delete_release_asset`].
@@ -892,9 +892,44 @@ impl Forge {
         name: &str,
         bytes: Vec<u8>,
     ) -> Result<Value, ForgeError> {
+        self.upload_attachment(
+            &format!("repos/{owner}/{repo}/releases/{id}/assets"),
+            name,
+            bytes,
+        )
+        .await
+    }
+
+    /// Attach a file to an existing issue/PR or one of its discussion comments.
+    pub async fn upload_issue_attachment(
+        &self,
+        owner: &str,
+        repo: &str,
+        target: IssueAttachmentTarget,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Value, ForgeError> {
+        let target = match target {
+            IssueAttachmentTarget::Issue(index) => index.to_string(),
+            IssueAttachmentTarget::Comment(id) => format!("comments/{id}"),
+        };
+        self.upload_attachment(
+            &format!("repos/{owner}/{repo}/issues/{target}/assets"),
+            name,
+            bytes,
+        )
+        .await
+    }
+
+    async fn upload_attachment(
+        &self,
+        path: &str,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Value, ForgeError> {
         self.rest
             .post_multipart(
-                &format!("repos/{owner}/{repo}/releases/{id}/assets"),
+                path,
                 &[("name", name.to_owned())],
                 "attachment",
                 name.to_owned(),
@@ -1104,6 +1139,15 @@ impl Forge {
         let path = rerun_path(self.flavor().await, owner, repo, run_id, job_id);
         self.rest.post_bare(&path).await
     }
+}
+
+/// Destination for a discussion attachment.
+#[derive(Debug)]
+pub enum IssueAttachmentTarget {
+    /// Issue or pull request number.
+    Issue(i64),
+    /// Discussion comment ID.
+    Comment(i64),
 }
 
 /// Builds the rerun path, per flavor. The whole-run path is the same on both; a single job is

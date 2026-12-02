@@ -349,8 +349,7 @@ impl RestClient {
     /// `POST` of a `multipart/form-data` body carrying one file part, returning the created
     /// resource.
     ///
-    /// The release-asset upload is the only endpoint on this surface that is not JSON going in,
-    /// so this is deliberately narrow: exactly one part, named by `field`, sent as opaque bytes.
+    /// Sends one file part for an issue, comment, or release attachment.
     /// The caller has already read and size-checked the file — nothing here touches the disk.
     ///
     /// # Errors

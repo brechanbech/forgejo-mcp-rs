@@ -1114,6 +1114,28 @@ impl ForgejoMcp {
         Ok(result)
     }
 
+    /// Uploads an attachment on an issue, PR or discussion comment.
+    #[tool(
+        title = "Attach an image or file to an issue, PR or comment",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        ),
+        description = "Publish a staged file from FORGEJO_UPLOAD_ROOT as an attachment (requires write mode). Give owner, repo, file_path and either index (issue/PR number) or comment_id. Returns browser_download_url for inline Markdown images. Each successful call creates an attachment."
+    )]
+    async fn upload_issue_attachment(
+        &self,
+        Parameters(params): Parameters<tools::UploadIssueAttachmentParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.write_client()?;
+        let mut result = tools::upload_issue_attachment(client, &self.upload, params).await?;
+        self.extend_window();
+        result.content.push(ContentBlock::text(self.window_note()));
+        Ok(result)
+    }
+
     /// Uploads a local file as a release asset.
     #[tool(
         title = "Upload a release asset",
@@ -1254,7 +1276,7 @@ impl ServerHandler for ForgejoMcp {
              \"write mode is on\" without naming the instance is ambiguous. \
              delete_repo needs a `confirm` argument exactly equal to \"owner/repo\". \
              The other writes need write mode too: create_issue, edit_issue (which also closes \
-             or reopens an issue or pull request), comment_on_issue, create_branch, \
+             or reopens an issue or pull request), comment_on_issue, upload_issue_attachment, create_branch, \
              delete_branch, create_pull_request, create_pull_request_review, \
              merge_pull_request, and the single-commit file writes create_or_update_file and \
              delete_file. Both file writes take the file's current sha from get_file_contents \

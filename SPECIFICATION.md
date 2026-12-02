@@ -548,7 +548,8 @@ proven.
 | `list_release_assets` | **done** | The files attached to one release, by `release_id`; returns the `attachment_id` that deletion takes. |
 | `create_release` | **done** | Write-mode. `POST …/releases` with a `CreateReleaseOption`; the tag must already exist unless `target_commitish` creates it. |
 | `edit_release` | **done** | Write-mode. `PATCH …/releases/{id}` with a partial `EditReleaseOption`: `name`, `body`, `tag_name`, `target_commitish`, `draft`, `prerelease`. |
-| `upload_release_asset` | **done** | Write-mode. The one multipart endpoint, and the one local-disk read; confined to `FORGEJO_UPLOAD_ROOT`. |
+| `upload_release_asset` | **done** | Write-mode. Multipart upload confined to `FORGEJO_UPLOAD_ROOT`. |
+| `upload_issue_attachment` | **done** | Write-mode. Upload to an issue/PR or one of its discussion comments, with the same file limits as release assets. |
 | `delete_release_asset` | **done** | Write-mode. Detach one file by `attachment_id`. |
 
 All seven paths are identical on Forgejo and Gitea, request and response shape alike, so not one
