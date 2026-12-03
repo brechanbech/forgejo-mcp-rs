@@ -4167,8 +4167,8 @@ fn read_upload(
     Ok((published, bytes))
 }
 
-/// Uploads a file to the selected discussion target and returns the Forgejo attachment,
-/// including its `browser_download_url` for use in Markdown.
+/// Uploads a file to the selected discussion target and returns the upload details.
+/// The attachment under `asset` includes its `browser_download_url` for use in Markdown.
 pub async fn upload_issue_attachment(
     forge: &Forge,
     policy: &UploadPolicy,
@@ -4185,23 +4185,18 @@ pub async fn upload_issue_attachment(
             ));
         }
     };
-    let segment = |s: &str| {
-        if s.contains('/') {
-            return Err(McpError::invalid_params(
-                "owner and repo must each be a single name",
-                None,
-            ));
-        }
-        encode_repo_path(s).map_err(|e| McpError::invalid_params(e, None))
-    };
-    let owner = segment(&params.owner)?;
-    let repo = segment(&params.repo)?;
     let (name, bytes) = read_upload(policy, &params.file_path, params.name)?;
+    let uploaded = bytes.len();
     let asset = forge
-        .upload_issue_attachment(&owner, &repo, target, &name, bytes)
+        .upload_issue_attachment(&params.owner, &params.repo, target, &name, bytes)
         .await
         .map_err(to_mcp)?;
-    json_result(&asset)
+    json_result(&serde_json::json!({
+        "uploaded": name,
+        "bytes": uploaded,
+        "source": params.file_path,
+        "asset": asset,
+    }))
 }
 
 /// Uploads a local file as a release asset.
@@ -5395,7 +5390,15 @@ mod tests {
             );
             assert!(body.windows(payload.len()).any(|bytes| bytes == payload));
             let text = &result.content[0].as_text().unwrap().text;
-            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), reply);
+            assert_eq!(
+                serde_json::from_str::<Value>(text).unwrap(),
+                serde_json::json!({
+                    "uploaded": "screen shot.png",
+                    "bytes": payload.len(),
+                    "source": file.to_str().unwrap(),
+                    "asset": reply,
+                })
+            );
         }
     }
 

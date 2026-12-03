@@ -278,11 +278,11 @@ Grouped by subject. The second column marks the tools that need write mode.
 | `create_issue` | **write** | Create an issue (owner/repo/title, optional body) |
 | `edit_issue` | **write** | Edit an issue in place (owner/repo/index): `state` open/closed, `title`, `body`, `assignees`, `milestone`, `due_date`, `labels` (names). Only what is passed changes; works on a pull request's number too, so `state: closed` closes a PR unmerged |
 | `comment_on_issue` | **write** | Comment on an issue/PR (owner/repo/index/body) |
-| `upload_issue_attachment` | **write** | Attach a local file to an existing issue/PR (`index`) or discussion comment (`comment_id`). Returns the attachment, including `browser_download_url`. |
+| `upload_issue_attachment` | **write** | Attach a local file to an existing issue/PR (`index`) or discussion comment (`comment_id`). Returns `uploaded`, `bytes`, `source`, and `asset` (including `asset.browser_download_url`). |
 
-For example, stage `battle-hud.png` inside `FORGEJO_UPLOAD_ROOT` and call
+For example, stage `screenshot.png` inside `FORGEJO_UPLOAD_ROOT` and call
 `upload_issue_attachment` with `owner`, `repo`, `index` and the absolute `file_path`.
-Use the returned URL in Markdown as `![Battle HUD](url)`. To attach it to a specific
+Use `asset.browser_download_url` in Markdown as `![Screenshot](url)`. To attach it to a specific
 comment instead, pass its `comment_id` from `list_issue_comments` in place of `index`.
 
 ### Pull requests
@@ -381,8 +381,9 @@ Publishing a build is three calls: look the tag up with `get_release`, `create_r
 same-named asset first — Forgejo keeps both otherwise, rather than replacing. The release shows only
 its asset names; `list_release_assets` gives the `attachment_id` to delete by.
 
-Both `upload_release_asset` and `upload_issue_attachment` read local files for publication.
-They share these upload limits:
+Both `upload_release_asset` and `upload_issue_attachment` read local files. Files uploaded to
+public repositories become publicly downloadable, including attachments to issues, pull requests,
+and comments. Both tools enforce the following upload limits.
 
 - **Off unless configured.** With `FORGEJO_UPLOAD_ROOT` unset, every upload is refused. There is
   deliberately no fallback to the working directory: an MCP server's cwd is whatever its client

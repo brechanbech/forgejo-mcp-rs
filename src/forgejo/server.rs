@@ -1123,7 +1123,7 @@ impl ForgejoMcp {
             idempotent_hint = false,
             open_world_hint = true
         ),
-        description = "Publish a staged file from FORGEJO_UPLOAD_ROOT as an attachment (requires write mode). Give owner, repo, file_path and either index (issue/PR number) or comment_id. Returns browser_download_url for inline Markdown images. Each successful call creates an attachment."
+        description = "Publish a staged file from FORGEJO_UPLOAD_ROOT as an attachment (requires write mode). Give owner, repo, file_path and either index (issue/PR number) or comment_id. Returns asset.browser_download_url for inline Markdown images. Each successful call creates an attachment."
     )]
     async fn upload_issue_attachment(
         &self,
