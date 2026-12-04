@@ -3705,6 +3705,23 @@ pub struct EditReleaseParams {
     pub prerelease: Option<bool>,
 }
 
+/// Parameters for attaching a staged file to an existing issue, PR, or comment.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct UploadIssueAttachmentParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Issue or PR number. Supply exactly one of `index` and `comment_id`.
+    pub index: Option<i64>,
+    /// Discussion comment ID from `list_issue_comments`, for an attachment on that comment.
+    pub comment_id: Option<i64>,
+    /// Absolute path inside the configured `FORGEJO_UPLOAD_ROOT`.
+    pub file_path: String,
+    /// Optional published filename; defaults to the staged file's name.
+    pub name: Option<String>,
+}
+
 /// Parameters for the `upload_release_asset` tool.
 #[derive(Debug, serde::Deserialize, JsonSchema)]
 pub struct UploadReleaseAssetParams {
@@ -4072,7 +4089,7 @@ fn read_upload(
     let Some(configured_root) = policy.root.as_deref() else {
         return Err(McpError::invalid_params(
             "uploads are disabled: set FORGEJO_UPLOAD_ROOT on the MCP server to the directory \
-             release assets may be read from, then restart it"
+             attachments may be read from, then restart it"
                 .to_owned(),
             None,
         ));
@@ -4148,6 +4165,38 @@ fn read_upload(
         McpError::invalid_params(format!("cannot read {}: {e}", path.display()), None)
     })?;
     Ok((published, bytes))
+}
+
+/// Uploads a file to the selected discussion target and returns the upload details.
+/// The attachment under `asset` includes its `browser_download_url` for use in Markdown.
+pub async fn upload_issue_attachment(
+    forge: &Forge,
+    policy: &UploadPolicy,
+    params: UploadIssueAttachmentParams,
+) -> Result<CallToolResult, McpError> {
+    use super::client::IssueAttachmentTarget;
+    let target = match (params.index, params.comment_id) {
+        (Some(i), None) if i > 0 => IssueAttachmentTarget::Issue(i),
+        (None, Some(i)) if i > 0 => IssueAttachmentTarget::Comment(i),
+        _ => {
+            return Err(McpError::invalid_params(
+                "supply exactly one positive index or comment_id",
+                None,
+            ));
+        }
+    };
+    let (name, bytes) = read_upload(policy, &params.file_path, params.name)?;
+    let uploaded = bytes.len();
+    let asset = forge
+        .upload_issue_attachment(&params.owner, &params.repo, target, &name, bytes)
+        .await
+        .map_err(to_mcp)?;
+    json_result(&serde_json::json!({
+        "uploaded": name,
+        "bytes": uploaded,
+        "source": params.file_path,
+        "asset": asset,
+    }))
 }
 
 /// Uploads a local file as a release asset.
@@ -5278,6 +5327,81 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn discussion_attachments_send_the_file_to_the_selected_target() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let root = TempTree::new("discussion");
+        let payload = b"\x89PNG\r\n\x1a\n\x00\xff";
+        let file = root.write("screen shot.png", payload);
+        for (index, comment_id, route) in [(Some(12), None, "12"), (None, Some(9), "comments/9")] {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/", socket.local_addr().unwrap());
+            let api = Forge::new(&url::Url::parse(&base).unwrap(), "write-token").unwrap();
+            let reply = serde_json::json!({"id": 1, "browser_download_url": format!("{base}attachments/sample")});
+            let json = reply.to_string();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut content_length = None;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = Some(len.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; content_length.unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                write!(stream, "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}", json.len()).unwrap();
+                (request, body)
+            });
+
+            let result = upload_issue_attachment(
+                &api,
+                &policy(Some(root.path()), 1024),
+                UploadIssueAttachmentParams {
+                    owner: "org".into(),
+                    repo: "project".into(),
+                    index,
+                    comment_id,
+                    file_path: file.to_str().unwrap().into(),
+                    name: None,
+                },
+            )
+            .await
+            .unwrap();
+            let (request, body) = server.join().unwrap();
+            assert_eq!(
+                request.trim_end(),
+                format!(
+                    "POST /api/v1/repos/org/project/issues/{route}/assets?name=screen+shot.png HTTP/1.1"
+                )
+            );
+            assert!(
+                String::from_utf8_lossy(&body)
+                    .contains("name=\"attachment\"; filename=\"screen shot.png\"")
+            );
+            assert!(body.windows(payload.len()).any(|bytes| bytes == payload));
+            let text = &result.content[0].as_text().unwrap().text;
+            assert_eq!(
+                serde_json::from_str::<Value>(text).unwrap(),
+                serde_json::json!({
+                    "uploaded": "screen shot.png",
+                    "bytes": payload.len(),
+                    "source": file.to_str().unwrap(),
+                    "asset": reply,
+                })
+            );
+        }
+    }
+
     #[test]
     fn a_file_inside_the_root_is_read() {
         let tree = TempTree::new("inside");
@@ -5334,14 +5458,19 @@ mod tests {
         let outside = TempTree::new("traverse-out");
         let _secret = outside.write("id_rsa", b"key");
 
-        let climbing = format!(
-            "{}/../{}/id_rsa",
-            root.path().display(),
-            outside.path().file_name().unwrap().to_str().unwrap()
-        );
+        // Windows verbatim paths from canonicalize() do not interpret "..".
+        let climbing = std::env::temp_dir()
+            .join(root.path().file_name().unwrap())
+            .join("..")
+            .join(outside.path().file_name().unwrap())
+            .join("id_rsa");
 
-        let err = read_upload(&policy(Some(root.path()), 1024), &climbing, None)
-            .expect_err("`..` must not escape the root");
+        let err = read_upload(
+            &policy(Some(root.path()), 1024),
+            climbing.to_str().unwrap(),
+            None,
+        )
+        .expect_err("`..` must not escape the root");
         assert!(
             err.message.contains("outside FORGEJO_UPLOAD_ROOT"),
             "unexpected message: {}",

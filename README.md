@@ -59,7 +59,7 @@ The server is configured by environment variables:
 | `FORGEJO_WRITE_MINUTES` | no | `10` | Default write-mode window (minutes, max 60). |
 | `FORGEJO_MIRROR_TOKEN` | no | — | Credential `add_push_mirror` sends as the remote's password (e.g. a GitHub PAT). Kept out of the conversation — never passed as a tool argument. Omit if you only use `use_ssh=true` mirrors. |
 | `FORGEJO_MIGRATE_TOKEN` | no | — | Credential `migrate_repo` sends to the **source** instance it reads from. Also never passed as a tool argument. Kept separate from `FORGEJO_MIRROR_TOKEN` on purpose — that one authenticates to a push *target*, so sharing a variable would send a credential to a host it was never issued for. Omit if you only migrate public repos. |
-| `FORGEJO_UPLOAD_ROOT` | no | — | Directory `upload_release_asset` may read files from. **Uploading is disabled while this is unset** — see [Release assets](#release-assets). |
+| `FORGEJO_UPLOAD_ROOT` | no | — | Directory for local issue, comment and release attachments. **Uploading is disabled while this is unset** — see [Release assets](#release-assets). |
 | `FORGEJO_UPLOAD_MAX_MB` | no | `100` | Ceiling on one uploaded asset (MiB). The file is read into memory to be sent. |
 | `FORGEJO_URL` | no | `https://codeberg.org` | Instance base URL. |
 | `FORGEJO_FLAVOR` | no | `auto` | `forgejo`, `gitea`, or `auto` to detect from the instance version. Only the Actions (CI) tools consult it — see [Forgejo and Gitea](#forgejo-and-gitea). |
@@ -278,6 +278,12 @@ Grouped by subject. The second column marks the tools that need write mode.
 | `create_issue` | **write** | Create an issue (owner/repo/title, optional body) |
 | `edit_issue` | **write** | Edit an issue in place (owner/repo/index): `state` open/closed, `title`, `body`, `assignees`, `milestone`, `due_date`, `labels` (names). Only what is passed changes; works on a pull request's number too, so `state: closed` closes a PR unmerged |
 | `comment_on_issue` | **write** | Comment on an issue/PR (owner/repo/index/body) |
+| `upload_issue_attachment` | **write** | Attach a local file to an existing issue/PR (`index`) or discussion comment (`comment_id`). Returns `uploaded`, `bytes`, `source`, and `asset` (including `asset.browser_download_url`). |
+
+For example, stage `screenshot.png` inside `FORGEJO_UPLOAD_ROOT` and call
+`upload_issue_attachment` with `owner`, `repo`, `index` and the absolute `file_path`.
+Use `asset.browser_download_url` in Markdown as `![Screenshot](url)`. To attach it to a specific
+comment instead, pass its `comment_id` from `list_issue_comments` in place of `index`.
 
 ### Pull requests
 
@@ -375,8 +381,9 @@ Publishing a build is three calls: look the tag up with `get_release`, `create_r
 same-named asset first — Forgejo keeps both otherwise, rather than replacing. The release shows only
 its asset names; `list_release_assets` gives the `attachment_id` to delete by.
 
-`upload_release_asset` is the only tool that reads the local disk, and whatever it reads becomes
-a publicly downloadable file. So it is confined rather than trusted:
+Both `upload_release_asset` and `upload_issue_attachment` read local files. Files uploaded to
+public repositories become publicly downloadable, including attachments to issues, pull requests,
+and comments. Both tools enforce the following upload limits.
 
 - **Off unless configured.** With `FORGEJO_UPLOAD_ROOT` unset, every upload is refused. There is
   deliberately no fallback to the working directory: an MCP server's cwd is whatever its client
