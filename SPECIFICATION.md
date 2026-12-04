@@ -1120,6 +1120,55 @@ unchanged: off while `FORGEJO_UPLOAD_ROOT` is unset, confined to that directory,
 so a client reads both upload tools alike. That makes 60 tools. The lockfile also moves
 `pin-project-lite` from 0.2.17, which was yanked, to 0.2.19.
 
+### Unreleased — the pull-request review cycle
+
+`create_pull_request_review` (v0.23.0) could post a verdict and a summary, which is one step of
+a review. The rest is now in place, on endpoints Forgejo 17 and Gitea serve at the same paths
+with the same bodies, so none of it consults `Flavor`:
+
+| Tool | Request | Hints |
+|---|---|---|
+| `create_pull_request_review` | `POST …/pulls/{n}/reviews`, now with `PENDING` and `comments` | neither |
+| `get_pull_request_review` | `GET …/pulls/{n}/reviews/{id}` | read-only |
+| `list_pull_request_review_comments` | `GET …/pulls/{n}/reviews/{id}/comments` | read-only |
+| `submit_pull_request_review` | `POST …/pulls/{n}/reviews/{id}` | neither |
+| `delete_pull_request_review` | `DELETE …/pulls/{n}/reviews/{id}` | destructive |
+| `dismiss_pull_request_review` | `POST …/reviews/{id}/dismissals`, or `…/undismissals` with `undo` | destructive, idempotent |
+| `request_pull_request_reviewers` | `POST` or, with `cancel`, `DELETE …/pulls/{n}/requested_reviewers` | destructive, idempotent |
+
+Design notes:
+
+- **Lines are named by side.** The forges anchor an inline comment with `new_position` (a
+  line of the new file) or `old_position` (a removed line), the other left at 0, and report it
+  back as `position` / `original_position`. Those names say nothing about which file they
+  count in, so both directions use `new_line` and `old_line`, and a comment that gives both,
+  neither, or 0 is refused before any request. Forgejo's `extra_lines_count`, for a comment
+  over several lines, is not offered: Gitea has no such field.
+- **Pending is for creating only.** A draft review is made with verdict `pending` and gets
+  its real verdict from `submit_pull_request_review`, which refuses `pending`.
+- **Dismissal needs a reason.** The forges accept an empty `message`; this server does not,
+  because the reviewer sees it, and a dismissal without one reads as unexplained. `undo` takes
+  no message, matching `…/undismissals`, which takes no body. Dismissal is marked destructive
+  although it is reversible: it overrides another person's verdict, typically to unblock a
+  merge.
+- **Review requests answer with the whole list.** A request returns only the entries it
+  added, and a cancellation returns nothing, so the pull request is read back and its
+  `requested_reviewers` and `requested_reviewers_teams` reported. Withdrawing requests removes
+  something, so the tool is marked destructive.
+- **Live-tested on Codeberg (Forgejo 17) and gitea.com, 4 December 2026,** in `mcp-scratch`:
+  a pending review with one comment on an added line (`new_line: 2`) and one on a removed
+  line (`old_line: 1`), read back on the right lines and sides; submitted as `comment`; read
+  with `get_pull_request_review`; deleted, both submitted and as a pending draft. The
+  forges' own rules found along the way are in the tool descriptions: Forgejo wants a `body`
+  even for `PENDING` (Gitea does not); neither will take `approve` or `request_changes` on
+  your own pull request, nor request its author as a reviewer; and only an `APPROVED` or
+  `REQUEST_CHANGES` review can be dismissed (403 otherwise). So dismissal, approval and
+  review requests need a second account and remain untested live. Gitea gives a pending
+  review an empty `html_url`, which is dropped rather than reported as `""`.
+- **Not covered:** adding one comment to an existing pending review (`POST
+  …/reviews/{id}/comments` exists on Forgejo only) and resolving a conversation (no API on
+  either forge). Inline comments go in with `create_pull_request_review` instead.
+
 ## Error handling
 
 `ApiError`s map to MCP errors in `mcp_core::to_mcp`, keyed off `ApiError::is_caller_error`:
@@ -1361,7 +1410,7 @@ what the instance-naming rule was reaching for.
 
 ### Toolsets
 
-A server lists every tool today: 60 of them, about 79 KB of listing (roughly 20,000 tokens),
+A server lists every tool today: 66 of them, about 87 KB of listing (roughly 22,000 tokens),
 and twice that across the two servers. Directory reviews (Glama) call that too many, and some
 clients cap how many tools they will load across all their servers. Under forges, a server
 starts lean and takes on groups of tools as the work calls for them, and remembers what it was

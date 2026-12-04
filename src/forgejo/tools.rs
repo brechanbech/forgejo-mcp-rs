@@ -2043,6 +2043,13 @@ struct RawReview {
     comments_count: Option<i64>,
     submitted_at: Option<String>,
     html_url: Option<String>,
+    /// The team a `REQUEST_REVIEW` entry asks, when a team rather than a user was requested.
+    team: Option<RawTeam>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RawTeam {
+    name: Option<String>,
 }
 
 /// A slimmed pull-request review (the raw form embeds a full user object each).
@@ -2058,11 +2065,14 @@ struct ReviewSummary {
     comments_count: Option<i64>,
     submitted_at: Option<String>,
     url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    team: Option<String>,
 }
 
 fn summarize_review(r: RawReview) -> ReviewSummary {
     ReviewSummary {
         id: r.id,
+        team: r.team.and_then(|t| t.name),
         user: r.user.and_then(|u| u.login),
         body: r.body,
         state: r.state,
@@ -2071,7 +2081,7 @@ fn summarize_review(r: RawReview) -> ReviewSummary {
         stale: r.stale,
         comments_count: r.comments_count,
         submitted_at: r.submitted_at,
-        url: r.html_url,
+        url: r.html_url.filter(|u| !u.is_empty()),
     }
 }
 
@@ -3213,52 +3223,392 @@ pub struct CreatePullRequestReviewParams {
     pub repo: String,
     /// Pull-request number.
     pub index: i64,
+    /// `approve`, `request_changes` or `comment` to submit now, or `pending` to start a draft
+    /// review that only you can see until `submit_pull_request_review` gives it a verdict.
+    pub verdict: String,
+    /// The review's summary text (Markdown). The forge requires it for `request_changes` and
+    /// `comment`, and Forgejo also for `pending`.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The commit the review is of (full SHA). Defaults to the pull request's current head.
+    #[serde(default)]
+    pub commit_id: Option<String>,
+    /// Inline comments, each anchored to one line of one file in the diff.
+    #[serde(default)]
+    pub comments: Vec<InlineReviewComment>,
+}
+
+/// One inline review comment, on a line of the new file or of the old one.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct InlineReviewComment {
+    /// The file's path in the repository, as `list_pull_request_files` gives it.
+    pub path: String,
+    /// The comment (Markdown).
+    pub body: String,
+    /// Line number in the new version of the file: an added or unchanged line. Give this or
+    /// `old_line`, not both.
+    #[serde(default)]
+    pub new_line: Option<u32>,
+    /// Line number in the old version of the file: a removed line. Give this or `new_line`,
+    /// not both.
+    #[serde(default)]
+    pub old_line: Option<u32>,
+}
+
+/// Maps a caller's verdict to the forges' review event. `pending` is allowed only where a
+/// review is being created, since a pending review cannot be submitted as pending.
+fn review_event(verdict: &str, allow_pending: bool) -> Result<&'static str, McpError> {
+    match verdict {
+        "approve" => Ok("APPROVED"),
+        "request_changes" => Ok("REQUEST_CHANGES"),
+        "comment" => Ok("COMMENT"),
+        "pending" if allow_pending => Ok("PENDING"),
+        other => {
+            let allowed = if allow_pending {
+                "`approve`, `request_changes`, `comment` or `pending`"
+            } else {
+                "`approve`, `request_changes` or `comment`"
+            };
+            Err(McpError::invalid_params(
+                format!("verdict must be {allowed}, not {other:?}"),
+                None,
+            ))
+        }
+    }
+}
+
+/// Builds the `CreatePullReviewOptions` body. Each inline comment names exactly one side: the
+/// forges read a non-zero `new_position` as a line of the new file and a non-zero
+/// `old_position` as a line of the old one.
+fn create_review_body(params: &CreatePullRequestReviewParams) -> Result<Value, McpError> {
+    let event = review_event(&params.verdict, true)?;
+    let mut body = serde_json::Map::new();
+    body.insert("event".to_owned(), Value::String(event.to_owned()));
+    if let Some(text) = &params.body {
+        body.insert("body".to_owned(), Value::String(text.clone()));
+    }
+    if let Some(commit) = params.commit_id.as_deref() {
+        body.insert("commit_id".to_owned(), Value::String(full_sha(commit)?));
+    }
+    if !params.comments.is_empty() {
+        let mut comments = Vec::with_capacity(params.comments.len());
+        for (i, c) in params.comments.iter().enumerate() {
+            let (new, old) = match (c.new_line, c.old_line) {
+                (Some(n), None) if n > 0 => (n, 0),
+                (None, Some(o)) if o > 0 => (0, o),
+                _ => {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "comments[{i}] ({}): give exactly one of new_line and old_line, \
+                             as a line number from 1",
+                            c.path
+                        ),
+                        None,
+                    ));
+                }
+            };
+            comments.push(serde_json::json!({
+                "path": c.path,
+                "body": c.body,
+                "new_position": new,
+                "old_position": old,
+            }));
+        }
+        body.insert("comments".to_owned(), Value::Array(comments));
+    }
+    Ok(Value::Object(body))
+}
+
+/// Creates a review on a pull request: submitted with a verdict, or pending.
+pub async fn create_pull_request_review(
+    forge: &Forge,
+    params: CreatePullRequestReviewParams,
+) -> Result<CallToolResult, McpError> {
+    let body = create_review_body(&params)?;
+    let raw = forge
+        .create_pull_request_review(&params.owner, &params.repo, params.index, &body)
+        .await
+        .map_err(to_mcp)?;
+    let review: RawReview = decode(raw)?;
+    json_result(&summarize_review(review))
+}
+
+/// One review on a pull request, addressed by its id from `list_pull_request_reviews`.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct ReviewRef {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Pull-request number.
+    pub index: i64,
+    /// Review id, from `list_pull_request_reviews` or the tool that created it.
+    pub review_id: i64,
+}
+
+/// Reads one review.
+pub async fn get_pull_request_review(
+    forge: &Forge,
+    params: ReviewRef,
+) -> Result<CallToolResult, McpError> {
+    let raw = forge
+        .get_pull_request_review(&params.owner, &params.repo, params.index, params.review_id)
+        .await
+        .map_err(to_mcp)?;
+    let review: RawReview = decode(raw)?;
+    json_result(&summarize_review(review))
+}
+
+// A loose inline-review-comment shape. The forges put a comment on a new-file line in
+// `position` and on an old-file line in `original_position`, leaving the other at 0.
+#[derive(Debug, serde::Deserialize)]
+struct RawReviewComment {
+    id: Option<i64>,
+    user: Option<RawUser>,
+    body: Option<String>,
+    path: Option<String>,
+    position: Option<i64>,
+    original_position: Option<i64>,
+    commit_id: Option<String>,
+    diff_hunk: Option<String>,
+    resolver: Option<RawUser>,
+    created_at: Option<String>,
+    html_url: Option<String>,
+}
+
+/// A slimmed inline review comment, with its line named as `new_line` or `old_line` — the
+/// same names `create_pull_request_review` takes.
+#[derive(Debug, Serialize)]
+struct ReviewCommentSummary {
+    id: Option<i64>,
+    user: Option<String>,
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_line: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_line: Option<i64>,
+    body: Option<String>,
+    /// The diff lines around the comment, for context.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff_hunk: Option<String>,
+    commit_id: Option<String>,
+    /// Who marked the conversation resolved; absent while it is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_by: Option<String>,
+    created_at: Option<String>,
+    url: Option<String>,
+}
+
+fn summarize_review_comment(c: RawReviewComment) -> ReviewCommentSummary {
+    let positive = |n: Option<i64>| n.filter(|&n| n > 0);
+    ReviewCommentSummary {
+        id: c.id,
+        user: c.user.and_then(|u| u.login),
+        path: c.path,
+        new_line: positive(c.position),
+        old_line: positive(c.original_position),
+        body: c.body,
+        diff_hunk: c.diff_hunk.filter(|h| !h.is_empty()),
+        commit_id: c.commit_id,
+        resolved_by: c.resolver.and_then(|u| u.login),
+        created_at: c.created_at,
+        url: c.html_url,
+    }
+}
+
+/// Lists a review's inline comments.
+pub async fn list_pull_request_review_comments(
+    forge: &Forge,
+    params: ReviewRef,
+) -> Result<CallToolResult, McpError> {
+    let raw = forge
+        .list_pull_request_review_comments(
+            &params.owner,
+            &params.repo,
+            params.index,
+            params.review_id,
+        )
+        .await
+        .map_err(to_mcp)?;
+    let comments: Vec<RawReviewComment> = decode(raw)?;
+    let items: Vec<ReviewCommentSummary> =
+        comments.into_iter().map(summarize_review_comment).collect();
+    json_result(&serde_json::json!({ "total": items.len(), "items": items }))
+}
+
+/// Parameters for the `submit_pull_request_review` tool.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct SubmitPullRequestReviewParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Pull-request number.
+    pub index: i64,
+    /// Id of a pending review (state `PENDING`).
+    pub review_id: i64,
     /// `approve`, `request_changes` or `comment`.
     pub verdict: String,
     /// The review's summary text (Markdown). The forge requires it for `request_changes` and
     /// `comment`.
     #[serde(default)]
     pub body: Option<String>,
-    /// The commit the review is of (full SHA). Defaults to the pull request's current head.
-    #[serde(default)]
-    pub commit_id: Option<String>,
 }
 
-/// Submits a review verdict on a pull request.
-pub async fn create_pull_request_review(
+/// Submits a pending review with a verdict.
+pub async fn submit_pull_request_review(
     forge: &Forge,
-    params: CreatePullRequestReviewParams,
+    params: SubmitPullRequestReviewParams,
 ) -> Result<CallToolResult, McpError> {
-    let event = match params.verdict.as_str() {
-        "approve" => "APPROVED",
-        "request_changes" => "REQUEST_CHANGES",
-        "comment" => "COMMENT",
-        other => {
-            return Err(McpError::invalid_params(
-                format!("verdict must be `approve`, `request_changes` or `comment`, not {other:?}"),
-                None,
-            ));
-        }
-    };
-    let mut body = serde_json::Map::new();
-    body.insert("event".to_owned(), Value::String(event.to_owned()));
+    let event = review_event(&params.verdict, false)?;
+    let mut body = serde_json::json!({ "event": event });
     if let Some(text) = params.body {
-        body.insert("body".to_owned(), Value::String(text));
-    }
-    if let Some(commit) = params.commit_id.as_deref() {
-        body.insert("commit_id".to_owned(), Value::String(full_sha(commit)?));
+        body["body"] = Value::String(text);
     }
     let raw = forge
-        .create_pull_request_review(
+        .submit_pull_request_review(
             &params.owner,
             &params.repo,
             params.index,
-            &Value::Object(body),
+            params.review_id,
+            &body,
         )
         .await
         .map_err(to_mcp)?;
     let review: RawReview = decode(raw)?;
     json_result(&summarize_review(review))
+}
+
+/// Deletes a review, inline comments and all.
+pub async fn delete_pull_request_review(
+    forge: &Forge,
+    params: ReviewRef,
+) -> Result<CallToolResult, McpError> {
+    forge
+        .delete_pull_request_review(&params.owner, &params.repo, params.index, params.review_id)
+        .await
+        .map_err(to_mcp)?;
+    json_result(&serde_json::json!({
+        "deleted": true,
+        "index": params.index,
+        "review_id": params.review_id,
+    }))
+}
+
+/// Parameters for the `dismiss_pull_request_review` tool.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct DismissPullRequestReviewParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Pull-request number.
+    pub index: i64,
+    /// Review id, from `list_pull_request_reviews`.
+    pub review_id: i64,
+    /// Why the review is dismissed, shown to the reviewer. Required to dismiss; not taken with
+    /// `undo`.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Restore a dismissed review instead of dismissing it.
+    #[serde(default)]
+    pub undo: bool,
+}
+
+/// Dismisses a review, so it no longer counts toward approval, or restores a dismissed one.
+pub async fn dismiss_pull_request_review(
+    forge: &Forge,
+    params: DismissPullRequestReviewParams,
+) -> Result<CallToolResult, McpError> {
+    let body = match (params.undo, params.message) {
+        (false, Some(message)) if !message.trim().is_empty() => {
+            Some(serde_json::json!({ "message": message }))
+        }
+        (false, _) => {
+            return Err(McpError::invalid_params(
+                "dismissing a review needs a `message` saying why; the reviewer sees it",
+                None,
+            ));
+        }
+        (true, None) => None,
+        (true, Some(_)) => {
+            return Err(McpError::invalid_params(
+                "`message` is for dismissing; restoring a review with `undo` takes none",
+                None,
+            ));
+        }
+    };
+    let raw = forge
+        .dismiss_pull_request_review(
+            &params.owner,
+            &params.repo,
+            params.index,
+            params.review_id,
+            body.as_ref(),
+        )
+        .await
+        .map_err(to_mcp)?;
+    let review: RawReview = decode(raw)?;
+    json_result(&summarize_review(review))
+}
+
+/// Parameters for the `request_pull_request_reviewers` tool.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct RequestReviewersParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Pull-request number.
+    pub index: i64,
+    /// User logins to ask for a review.
+    #[serde(default)]
+    pub reviewers: Vec<String>,
+    /// Team names to ask for a review (organization repositories only).
+    #[serde(default)]
+    pub team_reviewers: Vec<String>,
+    /// Withdraw these requests instead of making them.
+    #[serde(default)]
+    pub cancel: bool,
+}
+
+/// Requests reviews from users or teams, or withdraws those requests, then reports who is
+/// requested now.
+pub async fn request_pull_request_reviewers(
+    forge: &Forge,
+    params: RequestReviewersParams,
+) -> Result<CallToolResult, McpError> {
+    if params.reviewers.is_empty() && params.team_reviewers.is_empty() {
+        return Err(McpError::invalid_params(
+            "name at least one of `reviewers` or `team_reviewers`",
+            None,
+        ));
+    }
+    let body = serde_json::json!({
+        "reviewers": params.reviewers,
+        "team_reviewers": params.team_reviewers,
+    });
+    forge
+        .request_pull_request_reviewers(
+            &params.owner,
+            &params.repo,
+            params.index,
+            &body,
+            params.cancel,
+        )
+        .await
+        .map_err(to_mcp)?;
+    // A request answers with only the entries it added, and a cancellation with nothing, so
+    // the pull request is read back for the whole current list.
+    let pull = forge
+        .get_pull_request(&params.owner, &params.repo, params.index)
+        .await
+        .map_err(to_mcp)?;
+    json_result(&serde_json::json!({
+        "index": params.index,
+        "requested_reviewers": names_at(&pull, "/requested_reviewers", "login"),
+        "requested_teams": names_at(&pull, "/requested_reviewers_teams", "name"),
+    }))
 }
 
 /// Encodes a caller's repository path for a request URL, refusing one that could leave the
@@ -7282,5 +7632,316 @@ index cc10f213c2..d3bf724104 100644
         let mut raw = codeberg_issue();
         raw["original_author"] = serde_json::json!("octocat");
         assert_eq!(slim_issue(&raw).original_author.as_deref(), Some("octocat"));
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::TcpListener;
+
+    /// One request as the stub server saw it: the request line and the body.
+    type Seen = (String, String);
+
+    /// Serves `replies` in order on a loopback port, one connection each, and records what it
+    /// was sent. A reply is a status and a body; an empty body is sent with no content type.
+    fn stub(replies: Vec<(u16, Value)>) -> (Forge, std::thread::JoinHandle<Vec<Seen>>) {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", socket.local_addr().unwrap());
+        let forge = Forge::new(&url::Url::parse(&base).unwrap(), "write-token").unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, reply) in replies {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let payload = if reply.is_null() {
+                    String::new()
+                } else {
+                    reply.to_string()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+                .unwrap();
+                seen.push((
+                    request.trim_end().to_owned(),
+                    String::from_utf8(body).unwrap(),
+                ));
+            }
+            seen
+        });
+        (forge, server)
+    }
+
+    fn body_of(seen: &Seen) -> Value {
+        serde_json::from_str(&seen.1).unwrap()
+    }
+
+    fn text(result: &CallToolResult) -> Value {
+        serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
+    }
+
+    /// A forge that nothing answers at: for refusals that must come before any request.
+    fn unreachable() -> Forge {
+        Forge::new(&url::Url::parse("http://127.0.0.1:9/").unwrap(), "t").unwrap()
+    }
+
+    fn create_params(extra: Value) -> CreatePullRequestReviewParams {
+        let mut base = serde_json::json!({ "owner": "o", "repo": "r", "index": 3 });
+        if let (Value::Object(base), Value::Object(extra)) = (&mut base, extra) {
+            base.extend(extra);
+        }
+        serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn a_pending_review_carries_inline_comments_on_either_side() {
+        let params = create_params(serde_json::json!({
+            "verdict": "pending",
+            "comments": [
+                { "path": "src/a.rs", "body": "new side", "new_line": 12 },
+                { "path": "src/b.rs", "body": "old side", "old_line": 4 },
+            ],
+        }));
+        let body = create_review_body(&params).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "event": "PENDING",
+                "comments": [
+                    { "path": "src/a.rs", "body": "new side", "new_position": 12, "old_position": 0 },
+                    { "path": "src/b.rs", "body": "old side", "new_position": 0, "old_position": 4 },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn an_inline_comment_must_name_exactly_one_line() {
+        for comment in [
+            serde_json::json!({ "path": "a", "body": "b" }),
+            serde_json::json!({ "path": "a", "body": "b", "new_line": 1, "old_line": 1 }),
+            serde_json::json!({ "path": "a", "body": "b", "new_line": 0 }),
+        ] {
+            let params = create_params(serde_json::json!({
+                "verdict": "comment", "body": "x", "comments": [comment],
+            }));
+            let err = create_review_body(&params).unwrap_err();
+            assert!(err.message.contains("comments[0] (a)"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn a_review_without_comments_sends_no_comments_field() {
+        let params = create_params(serde_json::json!({ "verdict": "approve" }));
+        assert_eq!(
+            create_review_body(&params).unwrap(),
+            serde_json::json!({ "event": "APPROVED" })
+        );
+    }
+
+    #[test]
+    fn pending_is_a_verdict_for_creating_only() {
+        assert_eq!(review_event("pending", true).unwrap(), "PENDING");
+        let err = review_event("pending", false).unwrap_err();
+        assert!(
+            err.message
+                .contains("`approve`, `request_changes` or `comment`")
+        );
+        assert!(review_event("lgtm", true).is_err());
+    }
+
+    #[test]
+    fn review_comments_name_their_side_and_resolver() {
+        let raw: Vec<RawReviewComment> = serde_json::from_value(serde_json::json!([
+            { "id": 1, "user": { "login": "a" }, "path": "x.rs", "position": 7,
+              "original_position": 0, "body": "on new", "diff_hunk": "@@ -1 +1 @@",
+              "resolver": { "login": "b" } },
+            { "id": 2, "user": { "login": "a" }, "path": "x.rs", "position": 0,
+              "original_position": 3, "body": "on old", "diff_hunk": "", "resolver": null },
+        ]))
+        .unwrap();
+        let slim: Vec<Value> = raw
+            .into_iter()
+            .map(|c| serde_json::to_value(summarize_review_comment(c)).unwrap())
+            .collect();
+        assert_eq!(slim[0]["new_line"], 7);
+        assert!(slim[0].get("old_line").is_none());
+        assert_eq!(slim[0]["resolved_by"], "b");
+        assert_eq!(slim[1]["old_line"], 3);
+        assert!(slim[1].get("new_line").is_none());
+        assert!(slim[1].get("diff_hunk").is_none());
+        assert!(slim[1].get("resolved_by").is_none());
+    }
+
+    #[test]
+    fn a_team_review_request_names_the_team() {
+        let raw: RawReview = serde_json::from_value(serde_json::json!({
+            "id": 5, "user": null, "state": "REQUEST_REVIEW", "team": { "name": "core" },
+        }))
+        .unwrap();
+        let slim = serde_json::to_value(summarize_review(raw)).unwrap();
+        assert_eq!(slim["team"], "core");
+    }
+
+    #[tokio::test]
+    async fn submitting_posts_the_verdict_to_the_review() {
+        let (forge, server) = stub(vec![(
+            200,
+            serde_json::json!({ "id": 9, "state": "APPROVED" }),
+        )]);
+        let params: SubmitPullRequestReviewParams = serde_json::from_value(serde_json::json!({
+            "owner": "o", "repo": "r", "index": 3, "review_id": 9,
+            "verdict": "approve", "body": "ok",
+        }))
+        .unwrap();
+        let result = submit_pull_request_review(&forge, params).await.unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen[0].0,
+            "POST /api/v1/repos/o/r/pulls/3/reviews/9 HTTP/1.1"
+        );
+        assert_eq!(
+            body_of(&seen[0]),
+            serde_json::json!({ "event": "APPROVED", "body": "ok" })
+        );
+        assert_eq!(text(&result)["state"], "APPROVED");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_review_sends_a_delete() {
+        let (forge, server) = stub(vec![(204, Value::Null)]);
+        let params: ReviewRef = serde_json::from_value(serde_json::json!({
+            "owner": "o", "repo": "r", "index": 3, "review_id": 9,
+        }))
+        .unwrap();
+        let result = delete_pull_request_review(&forge, params).await.unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen[0].0,
+            "DELETE /api/v1/repos/o/r/pulls/3/reviews/9 HTTP/1.1"
+        );
+        assert_eq!(text(&result)["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn dismissing_and_restoring_use_their_own_routes() {
+        let (forge, server) = stub(vec![
+            (200, serde_json::json!({ "id": 9, "dismissed": true })),
+            (200, serde_json::json!({ "id": 9, "dismissed": false })),
+        ]);
+        let dismiss = |extra: Value| -> DismissPullRequestReviewParams {
+            let mut p =
+                serde_json::json!({ "owner": "o", "repo": "r", "index": 3, "review_id": 9 });
+            if let (Value::Object(p), Value::Object(extra)) = (&mut p, extra) {
+                p.extend(extra);
+            }
+            serde_json::from_value(p).unwrap()
+        };
+        let done =
+            dismiss_pull_request_review(&forge, dismiss(serde_json::json!({ "message": "stale" })))
+                .await
+                .unwrap();
+        let undone =
+            dismiss_pull_request_review(&forge, dismiss(serde_json::json!({ "undo": true })))
+                .await
+                .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen[0].0,
+            "POST /api/v1/repos/o/r/pulls/3/reviews/9/dismissals HTTP/1.1"
+        );
+        assert_eq!(body_of(&seen[0]), serde_json::json!({ "message": "stale" }));
+        assert_eq!(
+            seen[1].0,
+            "POST /api/v1/repos/o/r/pulls/3/reviews/9/undismissals HTTP/1.1"
+        );
+        assert_eq!(seen[1].1, "");
+        assert_eq!(text(&done)["dismissed"], true);
+        assert_eq!(text(&undone)["dismissed"], false);
+
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "message": " " }),
+            serde_json::json!({ "undo": true, "message": "x" }),
+        ] {
+            assert!(
+                dismiss_pull_request_review(&unreachable(), dismiss(bad))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn requesting_reviewers_reports_who_is_requested_now() {
+        let pull = serde_json::json!({
+            "number": 3,
+            "requested_reviewers": [{ "login": "alice" }],
+            "requested_reviewers_teams": [{ "name": "core" }],
+        });
+        let (forge, server) = stub(vec![
+            (201, serde_json::json!([])),
+            (200, pull.clone()),
+            (204, Value::Null),
+            (200, pull),
+        ]);
+        let request = |cancel: bool| -> RequestReviewersParams {
+            serde_json::from_value(serde_json::json!({
+                "owner": "o", "repo": "r", "index": 3,
+                "reviewers": ["alice"], "team_reviewers": ["core"], "cancel": cancel,
+            }))
+            .unwrap()
+        };
+        let asked = request_pull_request_reviewers(&forge, request(false))
+            .await
+            .unwrap();
+        request_pull_request_reviewers(&forge, request(true))
+            .await
+            .unwrap();
+        let seen = server.join().unwrap();
+        let route = "/api/v1/repos/o/r/pulls/3/requested_reviewers HTTP/1.1";
+        assert_eq!(seen[0].0, format!("POST {route}"));
+        assert_eq!(
+            body_of(&seen[0]),
+            serde_json::json!({ "reviewers": ["alice"], "team_reviewers": ["core"] })
+        );
+        assert_eq!(seen[1].0, "GET /api/v1/repos/o/r/pulls/3 HTTP/1.1");
+        assert_eq!(seen[2].0, format!("DELETE {route}"));
+        assert_eq!(body_of(&seen[2]), body_of(&seen[0]));
+        assert_eq!(
+            text(&asked),
+            serde_json::json!({
+                "index": 3, "requested_reviewers": ["alice"], "requested_teams": ["core"],
+            })
+        );
+
+        let none: RequestReviewersParams =
+            serde_json::from_value(serde_json::json!({ "owner": "o", "repo": "r", "index": 3 }))
+                .unwrap();
+        assert!(
+            request_pull_request_reviewers(&unreachable(), none)
+                .await
+                .is_err()
+        );
     }
 }

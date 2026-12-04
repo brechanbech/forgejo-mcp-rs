@@ -12,7 +12,7 @@ Forgejo/Gitea REST API.
 > the forge — user, repos, issues, pull requests, search, orgs, notifications, comments,
 > reviews, and Actions (CI) runs — plus guarded writes (`create_repo`, `edit_repo`,
 > `create_branch`, `delete_branch`, `create_issue`, `edit_issue`, `comment_on_issue`,
-> `create_pull_request`, `create_pull_request_review`, `merge_pull_request`,
+> `create_pull_request`, the pull-request review cycle, `merge_pull_request`,
 > `create_or_update_file`, `delete_file`, `delete_repo`, `migrate_repo`, push-mirror
 > management, `dispatch_workflow`, `cancel_workflow_run` and `rerun_workflow`) gated behind a separate write token and a deliberate,
 > time-boxed **write mode**. See [`SPECIFICATION.md`](SPECIFICATION.md) for the full design.
@@ -292,9 +292,15 @@ comment instead, pass its `comment_id` from `list_issue_comments` in place of `i
 | `list_pull_requests` / `get_pull_request` | read | Pull requests in `owner/repo` (open by default); filter by `base` and `head` branch (`head` may be `owner:branch`) to ask whether a branch already has an open pull request, and by `author`; `sort` by `oldest`, `recentupdate`, `recentclose`, `mostcomment` and others, on both forges. Slimmed: branches, state, `head_sha`, author, labels and dates; `get_pull_request` adds the description, reviewers and merge details |
 | `list_pull_request_files` | read | Files a PR changes (auto-paginated), with per-file additions/deletions and rename info. Forgejo omits the hunks here — use `get_pull_request_diff` for content |
 | `get_pull_request_diff` | read | A PR's unified diff. `file_path` narrows it to one file (matching either side of a rename); otherwise truncated at 64 KiB, raise with `max_bytes` |
-| `list_pull_request_reviews` | read | Reviews on a PR — approve/request-changes/comment verdicts + summary bodies (inline comments as a count) |
+| `list_pull_request_reviews` | read | Reviews on a PR — approve/request-changes/comment verdicts + summary bodies (inline comments as a count). Outstanding review requests appear as `REQUEST_REVIEW`, a team's with its `team` |
+| `get_pull_request_review` | read | One review by `review_id`, in the same shape |
+| `list_pull_request_review_comments` | read | A review's inline comments: `path`, `new_line` or `old_line`, `body`, the `diff_hunk` around it, and `resolved_by` once resolved |
 | `create_pull_request` | **write** | Open a PR (owner/repo/title/head/base, optional body) |
-| `create_pull_request_review` | **write** | Review a PR (owner/repo/index/verdict): `approve`, `request_changes` or `comment`, with a summary `body` and optional `commit_id` |
+| `create_pull_request_review` | **write** | Review a PR (owner/repo/index/verdict): `approve`, `request_changes` or `comment` to submit at once, or `pending` for a draft only you can see. A summary `body`, optional `commit_id`, and inline `comments`, each `{path, body, new_line \| old_line}` |
+| `submit_pull_request_review` | **write** | Give a pending review its verdict (`review_id`, `verdict`, `body`); its inline comments are published with it |
+| `delete_pull_request_review` | **write** | Delete a review and its inline comments — a pending draft, or your own review |
+| `dismiss_pull_request_review` | **write** | Dismiss an approve or request-changes review with a `message` the reviewer sees, so it stops counting toward required approvals; `undo: true` restores it. Needs repo admin |
+| `request_pull_request_reviewers` | **write** | Ask users (`reviewers`) or teams (`team_reviewers`) for a review, or withdraw the requests with `cancel: true`. Answers with who is requested now |
 | `merge_pull_request` | **write** | Merge a PR (owner/repo/index): `style` merge/rebase/rebase-merge/squash/fast-forward-only, optional title/message, `delete_branch`, and a `head_sha` guard that refuses the merge if the head moved. Answers with the PR as it now stands |
 
 ### Actions (CI)

@@ -8,6 +8,27 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
+## [Unreleased]
+
+### Added
+- The pull-request review cycle, on Forgejo and Gitea alike:
+  - `create_pull_request_review` takes verdict `pending` for a draft review, and inline
+    `comments`, each `{path, body, new_line | old_line}`.
+  - `submit_pull_request_review` gives a pending review its verdict.
+  - `get_pull_request_review` reads one review; `list_pull_request_review_comments` reads a
+    review's inline comments, with `new_line`/`old_line`, the `diff_hunk` and `resolved_by`.
+  - `delete_pull_request_review` deletes a review and its comments.
+  - `dismiss_pull_request_review` dismisses a review with a required `message`, or restores
+    it with `undo`.
+  - `request_pull_request_reviewers` asks users or teams for a review, or withdraws the
+    requests with `cancel`, and answers with who is requested now.
+
+  The write tools need write mode. 66 tools in all.
+
+### Changed
+- Reviews in `list_pull_request_reviews` (and the other review tools) name the `team` of a
+  team review request.
+
 ## [0.27.2] — 2026-12-04
 
 ### Added

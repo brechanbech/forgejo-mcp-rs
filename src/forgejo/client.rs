@@ -742,6 +742,108 @@ impl Forge {
             .await
     }
 
+    /// `GET /repos/{owner}/{repo}/pulls/{index}/reviews/{id}` — one review.
+    pub async fn get_pull_request_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        index: i64,
+        id: i64,
+    ) -> Result<Value, ForgeError> {
+        self.rest
+            .get(
+                &format!("repos/{owner}/{repo}/pulls/{index}/reviews/{id}"),
+                &[],
+            )
+            .await
+    }
+
+    /// `GET /repos/{owner}/{repo}/pulls/{index}/reviews/{id}/comments` — a review's inline
+    /// comments, as `PullReviewComment`s. Unpaginated on both forges.
+    pub async fn list_pull_request_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        index: i64,
+        id: i64,
+    ) -> Result<Value, ForgeError> {
+        self.rest
+            .get(
+                &format!("repos/{owner}/{repo}/pulls/{index}/reviews/{id}/comments"),
+                &[],
+            )
+            .await
+    }
+
+    /// `POST /repos/{owner}/{repo}/pulls/{index}/reviews/{id}` — submit a pending review with a
+    /// verdict. The body is a `SubmitPullReviewOptions` (`event`, `body`); the response is the
+    /// review.
+    pub async fn submit_pull_request_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        index: i64,
+        id: i64,
+        body: &Value,
+    ) -> Result<Value, ForgeError> {
+        self.rest
+            .post(
+                &format!("repos/{owner}/{repo}/pulls/{index}/reviews/{id}"),
+                body,
+            )
+            .await
+    }
+
+    /// `DELETE /repos/{owner}/{repo}/pulls/{index}/reviews/{id}` — delete a review.
+    pub async fn delete_pull_request_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        index: i64,
+        id: i64,
+    ) -> Result<(), ForgeError> {
+        self.rest
+            .delete(&format!("repos/{owner}/{repo}/pulls/{index}/reviews/{id}"))
+            .await
+    }
+
+    /// `POST …/reviews/{id}/dismissals` with a `DismissPullReviewOptions` (`message`), or
+    /// `POST …/reviews/{id}/undismissals` with no body when `body` is `None`. Both answer with
+    /// the review.
+    pub async fn dismiss_pull_request_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        index: i64,
+        id: i64,
+        body: Option<&Value>,
+    ) -> Result<Value, ForgeError> {
+        let review = format!("repos/{owner}/{repo}/pulls/{index}/reviews/{id}");
+        match body {
+            Some(body) => self.rest.post(&format!("{review}/dismissals"), body).await,
+            None => self.rest.post_bare(&format!("{review}/undismissals")).await,
+        }
+    }
+
+    /// `POST` (request) or `DELETE` (cancel) `/repos/{owner}/{repo}/pulls/{index}/requested_reviewers`
+    /// with a `PullReviewRequestOptions` (`reviewers`, `team_reviewers`). The forges answer a
+    /// request with the new `REQUEST_REVIEW` entries and a cancellation with nothing.
+    pub async fn request_pull_request_reviewers(
+        &self,
+        owner: &str,
+        repo: &str,
+        index: i64,
+        body: &Value,
+        cancel: bool,
+    ) -> Result<Value, ForgeError> {
+        let path = format!("repos/{owner}/{repo}/pulls/{index}/requested_reviewers");
+        if cancel {
+            self.rest.delete_with_body(&path, body).await
+        } else {
+            self.rest.post(&path, body).await
+        }
+    }
+
     /// `DELETE /repos/{owner}/{repo}/branches/{branch}` — delete a branch. `branch` must come
     /// from [`encode_repo_path`]: a branch name may hold `/` and `#`.
     pub async fn delete_branch(
