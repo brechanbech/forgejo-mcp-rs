@@ -8,7 +8,7 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
-## [Unreleased]
+## [0.27.2] — 2026-12-04
 
 ### Added
 - `upload_issue_attachment`: attach a file from `FORGEJO_UPLOAD_ROOT` to an existing issue or

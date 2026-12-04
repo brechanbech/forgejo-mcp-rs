@@ -1109,6 +1109,17 @@ of them. The other changes leave this server as it was:
 
 The rest is authorization, Streamable HTTP, Skills and client fixes.
 
+### v0.27.2 — issue attachments
+
+**`upload_issue_attachment`**, the first outside contribution (MilqueAndToast, PR #1). It
+attaches a file to an issue or pull request (`POST …/issues/{index}/assets`) or to one
+discussion comment (`POST …/issues/comments/{id}/assets`), which Forgejo and Gitea serve at the
+same paths. It goes through `read_upload`, so it is held to `upload_release_asset`'s rules
+unchanged: off while `FORGEJO_UPLOAD_ROOT` is unset, confined to that directory, and capped by
+`FORGEJO_UPLOAD_MAX_MB`. It answers in the same shape too, `{uploaded, bytes, source, asset}`,
+so a client reads both upload tools alike. That makes 60 tools. The lockfile also moves
+`pin-project-lite` from 0.2.17, which was yanked, to 0.2.19.
+
 ## Error handling
 
 `ApiError`s map to MCP errors in `mcp_core::to_mcp`, keyed off `ApiError::is_caller_error`:
@@ -1350,7 +1361,7 @@ what the instance-naming rule was reaching for.
 
 ### Toolsets
 
-A server lists every tool today: 59 of them, about 71 KB of listing (roughly 18,000 tokens),
+A server lists every tool today: 60 of them, about 79 KB of listing (roughly 20,000 tokens),
 and twice that across the two servers. Directory reviews (Glama) call that too many, and some
 clients cap how many tools they will load across all their servers. Under forges, a server
 starts lean and takes on groups of tools as the work calls for them, and remembers what it was
