@@ -1120,7 +1120,7 @@ unchanged: off while `FORGEJO_UPLOAD_ROOT` is unset, confined to that directory,
 so a client reads both upload tools alike. That makes 60 tools. The lockfile also moves
 `pin-project-lite` from 0.2.17, which was yanked, to 0.2.19.
 
-### Unreleased — the pull-request review cycle
+### v0.27.3 — the pull-request review cycle
 
 `create_pull_request_review` (v0.23.0) could post a verdict and a summary, which is one step of
 a review. The rest is now in place, on endpoints Forgejo 17 and Gitea serve at the same paths

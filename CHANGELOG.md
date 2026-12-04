@@ -8,7 +8,7 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
-## [Unreleased]
+## [0.27.3] — 2026-12-04
 
 ### Added
 - The pull-request review cycle, on Forgejo and Gitea alike:
