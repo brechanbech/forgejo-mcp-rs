@@ -8,6 +8,19 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
+## [Unreleased]
+
+### Added
+- `upload_issue_attachment`: attach a file from `FORGEJO_UPLOAD_ROOT` to an existing issue or
+  pull request (`index`) or to one discussion comment (`comment_id`). Requires write mode and
+  shares `upload_release_asset`'s limits and result shape (`uploaded`, `bytes`, `source`,
+  `asset`); `asset.browser_download_url` is the link to embed in Markdown. Same paths on
+  Forgejo and Gitea. Contributed by MilqueAndToast in
+  [#1](https://codeberg.org/brechanbech/forgejo-mcp-rs/pulls/1).
+
+### Security
+- `pin-project-lite` 0.2.19 (from 0.2.17, which was yanked).
+
 ## [0.27.1] — 2026-11-27
 
 ### Changed
