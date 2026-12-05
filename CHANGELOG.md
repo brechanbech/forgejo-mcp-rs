@@ -8,6 +8,20 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
+## [Unreleased]
+
+### Added
+- Labels: `list_labels` (the repository's, plus its organization's marked `scope: org`),
+  `create_label`, `edit_label` (including `archived`) and `delete_label`.
+- Milestones: `list_milestones` (`state`, `name`), `create_milestone`, `edit_milestone`
+  (`state` closes or reopens) and `delete_milestone`.
+- `create_issue` takes `labels` (names) and `milestone` (id). 75 tools.
+
+### Fixed
+- `edit_issue` reported a label dropped by an exclusive scope (asking for `kind/bug` and
+  `kind/feature` keeps only one of them) as not found. Such labels are now listed in
+  `labels_excluded`; `labels_not_found` keeps the names the repository has no label for.
+
 ## [0.27.4] — 2026-12-05
 
 ### Added

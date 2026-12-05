@@ -11,7 +11,8 @@ Forgejo/Gitea REST API.
 > Status: **read-only by default, with opt-in guarded writes (since v0.2).** Read tools across
 > the forge — user, repos, issues, pull requests, search, orgs, notifications, comments,
 > reviews, and Actions (CI) runs — plus guarded writes (`create_repo`, `edit_repo`,
-> `create_branch`, `delete_branch`, `create_issue`, `edit_issue`, `comment_on_issue`,
+> `create_branch`, `delete_branch`, `create_issue`, `edit_issue`, `comment_on_issue`, labels and
+> milestones,
 > `create_pull_request`, the pull-request review cycle, `merge_pull_request`,
 > `create_or_update_file`, `delete_file`, `delete_repo`, `migrate_repo`, push-mirror
 > management, `dispatch_workflow`, `cancel_workflow_run` and `rerun_workflow`) gated behind a separate write token and a deliberate,
@@ -277,8 +278,8 @@ Grouped by subject. The second column marks the tools that need write mode.
 |---|---|---|
 | `list_issues` / `get_issue` | read | Issues in `owner/repo` (open by default), without the pull requests the forges also list as issues. Filter by `labels`, `milestones`, `author`, `assignee`, `mentioned`, `search`, and `since`/`before`; an unknown label or milestone name is refused, since the forge would list everything. `sort` (`oldest`, `recentupdate`, `mostcomment`, `nearduedate`, …) works on Forgejo; Gitea's issue listing has none, so it is refused there. Slimmed: state, author, labels, assignees, milestone, comment count and dates; `get_issue` adds the body, and the description's `attachments` (`id`, name, size) |
 | `list_issue_comments` | read | The whole comment thread on an issue/PR, oldest first, slimmed, with each comment's `attachments`; `since`/`before` filters, and `page`/`limit` paged here |
-| `create_issue` | **write** | Create an issue (owner/repo/title, optional body) |
-| `edit_issue` | **write** | Edit an issue in place (owner/repo/index): `state` open/closed, `title`, `body`, `assignees`, `milestone`, `due_date`, `labels` (names). Only what is passed changes; works on a pull request's number too, so `state: closed` closes a PR unmerged |
+| `create_issue` | **write** | Create an issue (owner/repo/title), optionally with `body`, `labels` (names) and `milestone` (id). Label names the repository has no label for come back in `labels_not_found` |
+| `edit_issue` | **write** | Edit an issue in place (owner/repo/index): `state` open/closed, `title`, `body`, `assignees`, `milestone`, `due_date`, `labels` (names). Only what is passed changes; works on a pull request's number too, so `state: closed` closes a PR unmerged. Labels not applied come back in `labels_not_found`, or `labels_excluded` when an exclusive scope kept another |
 | `comment_on_issue` | **write** | Comment on an issue/PR (owner/repo/index/body) |
 | `upload_issue_attachment` | **write** | Attach a local file to an existing issue/PR (`index`) or discussion comment (`comment_id`). Returns `uploaded`, `bytes`, `source`, and `asset` (including `asset.browser_download_url`). |
 | `download_attachment` | read | Fetch a file attached to an issue/PR (`index`), comment (`comment_id`) or release (`release_id`) by `attachment_id`. Images come back as images, short text as text; anything else is saved under `FORGEJO_DOWNLOAD_ROOT`. See [Downloading attachments](#downloading-attachments) |
@@ -287,6 +288,22 @@ For example, stage `screenshot.png` inside `FORGEJO_UPLOAD_ROOT` and call
 `upload_issue_attachment` with `owner`, `repo`, `index` and the absolute `file_path`.
 Use `asset.browser_download_url` in Markdown as `![Screenshot](url)`. To attach it to a specific
 comment instead, pass its `comment_id` from `list_issue_comments` in place of `index`.
+
+### Labels and milestones
+
+| Tool |  | Notes |
+|---|---|---|
+| `list_labels` | read | The labels issues in `owner/repo` can carry: the repository's own, and its organization's when the owner is one (`scope: org`). Each is `id`, `name`, `color` (`#rrggbb`), `description`, `exclusive`, `archived` |
+| `create_label` | **write** | `name` and `color` (six hex digits, `#` optional), optional `description` and `exclusive`. A `/` in the name scopes it (`kind/bug`); `exclusive` then allows one label of the scope per issue |
+| `edit_label` | **write** | By `label_id`: `name`, `color`, `description`, `exclusive`, `archived`. Only what is passed changes; a rename follows the label onto its issues |
+| `delete_label` | **write** | By `label_id`. The label comes off every issue that has it; archive it with `edit_label` to retire it instead. Answers with the label that went |
+| `list_milestones` | read | Open milestones unless `state` is `closed` or `all`; `name` matches part of the title. Each is `id`, `title`, `description`, `state`, `open_issues`, `closed_issues`, `due_on`, `closed_at` |
+| `create_milestone` | **write** | `title`, optional `description` and `due_on` (RFC 3339) |
+| `edit_milestone` | **write** | By `milestone_id`: `title`, `description`, `due_on`, `state` (`closed` closes it, `open` reopens it). A due date can be moved but not removed |
+| `delete_milestone` | **write** | By `milestone_id`. Its issues stay, without a milestone; close it with `edit_milestone` to keep the grouping. Answers with the milestone that went, with its issue counts |
+
+Issues take labels by name (`create_issue`, `edit_issue`) and milestones by id; `list_issues`
+filters by label name and milestone title.
 
 ### Pull requests
 

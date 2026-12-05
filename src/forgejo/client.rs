@@ -1098,6 +1098,154 @@ impl Forge {
             .await
     }
 
+    // --- labels and milestones ---
+
+    /// `GET /repos/{owner}/{repo}/labels` — the repository's own labels (paged). An
+    /// organization's labels, which its repositories can use too, are not among them; see
+    /// [`Forge::list_org_labels`].
+    pub async fn list_labels(
+        &self,
+        owner: &str,
+        repo: &str,
+        page: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<(Value, Option<usize>), ForgeError> {
+        self.rest
+            .get_list(
+                &format!("repos/{owner}/{repo}/labels"),
+                &paging(page, limit),
+            )
+            .await
+    }
+
+    /// `GET /orgs/{org}/labels` — an organization's labels (paged). `404` when `org` is a user.
+    pub async fn list_org_labels(
+        &self,
+        org: &str,
+        page: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<(Value, Option<usize>), ForgeError> {
+        self.rest
+            .get_list(&format!("orgs/{org}/labels"), &paging(page, limit))
+            .await
+    }
+
+    /// `GET /repos/{owner}/{repo}/labels/{id}` — one repository label.
+    pub async fn get_label(&self, owner: &str, repo: &str, id: i64) -> Result<Value, ForgeError> {
+        self.rest
+            .get(&format!("repos/{owner}/{repo}/labels/{id}"), &[])
+            .await
+    }
+
+    /// `POST /repos/{owner}/{repo}/labels` — create a label. The body is a `CreateLabelOption`.
+    pub async fn create_label(
+        &self,
+        owner: &str,
+        repo: &str,
+        body: &Value,
+    ) -> Result<Value, ForgeError> {
+        self.rest
+            .post(&format!("repos/{owner}/{repo}/labels"), body)
+            .await
+    }
+
+    /// `PATCH /repos/{owner}/{repo}/labels/{id}` — edit a label in place. The body is a partial
+    /// `EditLabelOption`; only the fields present change.
+    pub async fn edit_label(
+        &self,
+        owner: &str,
+        repo: &str,
+        id: i64,
+        body: &Value,
+    ) -> Result<Value, ForgeError> {
+        self.rest
+            .patch(&format!("repos/{owner}/{repo}/labels/{id}"), body)
+            .await
+    }
+
+    /// `DELETE /repos/{owner}/{repo}/labels/{id}` — delete a label, taking it off every issue
+    /// and pull request that carries it.
+    pub async fn delete_label(&self, owner: &str, repo: &str, id: i64) -> Result<(), ForgeError> {
+        self.rest
+            .delete(&format!("repos/{owner}/{repo}/labels/{id}"))
+            .await
+    }
+
+    /// `GET /repos/{owner}/{repo}/milestones` — milestones (paged). `state` is `open` (the
+    /// forges' default), `closed` or `all`; `name` keeps those whose title contains it.
+    pub async fn list_milestones(
+        &self,
+        owner: &str,
+        repo: &str,
+        state: Option<&str>,
+        name: Option<&str>,
+        page: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<(Value, Option<usize>), ForgeError> {
+        let mut query = paging(page, limit);
+        if let Some(state) = state {
+            query.push(("state", state.to_owned()));
+        }
+        if let Some(name) = name {
+            query.push(("name", name.to_owned()));
+        }
+        self.rest
+            .get_list(&format!("repos/{owner}/{repo}/milestones"), &query)
+            .await
+    }
+
+    /// `GET /repos/{owner}/{repo}/milestones/{id}` — one milestone.
+    pub async fn get_milestone(
+        &self,
+        owner: &str,
+        repo: &str,
+        id: i64,
+    ) -> Result<Value, ForgeError> {
+        self.rest
+            .get(&format!("repos/{owner}/{repo}/milestones/{id}"), &[])
+            .await
+    }
+
+    /// `POST /repos/{owner}/{repo}/milestones` — create a milestone. The body is a
+    /// `CreateMilestoneOption`.
+    pub async fn create_milestone(
+        &self,
+        owner: &str,
+        repo: &str,
+        body: &Value,
+    ) -> Result<Value, ForgeError> {
+        self.rest
+            .post(&format!("repos/{owner}/{repo}/milestones"), body)
+            .await
+    }
+
+    /// `PATCH /repos/{owner}/{repo}/milestones/{id}` — edit a milestone in place, closing or
+    /// reopening it with `state`. The body is a partial `EditMilestoneOption`.
+    pub async fn edit_milestone(
+        &self,
+        owner: &str,
+        repo: &str,
+        id: i64,
+        body: &Value,
+    ) -> Result<Value, ForgeError> {
+        self.rest
+            .patch(&format!("repos/{owner}/{repo}/milestones/{id}"), body)
+            .await
+    }
+
+    /// `DELETE /repos/{owner}/{repo}/milestones/{id}` — delete a milestone. Its issues stay,
+    /// without a milestone.
+    pub async fn delete_milestone(
+        &self,
+        owner: &str,
+        repo: &str,
+        id: i64,
+    ) -> Result<(), ForgeError> {
+        self.rest
+            .delete(&format!("repos/{owner}/{repo}/milestones/{id}"))
+            .await
+    }
+
     // --- push mirrors (repo-admin; auto-push this repo to an external remote) ---
 
     /// `POST /repos/{owner}/{repo}/push_mirrors` — add a push mirror. The body is a

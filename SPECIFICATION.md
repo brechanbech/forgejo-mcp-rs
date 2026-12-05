@@ -1217,6 +1217,69 @@ Design notes:
   wrong holder (an issue's attachment under a comment) is a 404 on both, so the forges check
   that the attachment belongs where the call says.
 
+### Unreleased — labels and milestones
+
+Issues could carry labels and a milestone (`edit_issue`, v0.23.0) and be filtered by them
+(`list_issues`), but nothing listed which labels and milestones a repository had, and
+`edit_issue` takes a milestone by id, which no tool gave. Eight tools fill that in, and
+`create_issue` takes `labels` and `milestone` too. 75 tools.
+
+| Tool | Request |
+|---|---|
+| `list_labels` | `GET /repos/{o}/{r}/labels`, then `GET /orgs/{o}/labels` |
+| `create_label` / `edit_label` / `delete_label` | `POST …/labels`, `PATCH` / `DELETE …/labels/{id}` |
+| `list_milestones` | `GET /repos/{o}/{r}/milestones?state=&name=` |
+| `create_milestone` / `edit_milestone` / `delete_milestone` | `POST …/milestones`, `PATCH` / `DELETE …/milestones/{id}` |
+| `create_issue` with labels | `POST …/issues`, then `PUT …/issues/{n}/labels` by name |
+
+Design notes:
+
+- **Labels an issue can carry, not only the repository's.** A repository in an organization
+  can use the organization's labels as well, and `edit_issue`'s by-name endpoint resolves both.
+  So `list_labels` also asks for the owner's organization labels and marks them `scope: org`;
+  a 404 there means the owner is a user, and any other failure (a token without the
+  organization scope) is reported in `org_labels_unread` without hiding the repository's own.
+  Both lists are short and walked whole. The edits and deletes work on repository labels only.
+- **Labels by name, milestones by id.** That is what the forges take: `PUT …/labels` accepts
+  names, and a milestone is addressed by id in an issue edit. `create_issue` has to set labels
+  in a second request, because `CreateIssueOption.labels` takes ids only. If that second
+  request fails, the error names the issue that was created, so a retry edits it instead of
+  making another.
+- **A dropped label is named, and why.** The forges drop label names silently in two cases.
+  A name the repository has no label for is listed in `labels_not_found`, as since v0.23.0.
+  The new case is an exclusive scope (`kind/bug` and `kind/feature` with `exclusive` set):
+  both forges keep only one label of the scope. Which one is not the order asked in: on gitea.com
+  `kind/feature`, the label created later, won whether it was asked for first or last. The ones dropped that way exist,
+  so they are listed in `labels_excluded` instead; they are recognised by sharing the scope of
+  an exclusive label that was applied. A name in that scope that does not exist lands there too,
+  since the answer cannot tell the two apart.
+- **Colours are spelled one way.** The forges take a colour with or without `#` and answer
+  without it. The tools take either, check it is six hex digits before sending, and report
+  `#rrggbb`.
+- **Deletes say what went.** `delete_label` and `delete_milestone` read the object first, so the
+  answer names the label, or the milestone with its issue counts. A second delete is a 404.
+  The descriptions point to the gentler alternative: archiving a label keeps it on old issues,
+  and closing a milestone keeps its grouping.
+- **A due date can be moved but not removed.** Neither forge's `EditMilestoneOption` can unset
+  one. Gitea also moves a due date to the end of its day (`23:59:59Z`), while Forgejo keeps the
+  instant sent and answers in the server's zone (`2026-12-31T01:00:00+01:00` for midnight UTC).
+- **Annotations.** The two lists are read-only. The creates are neither destructive nor
+  idempotent; the edits and deletes are destructive and idempotent, and are pinned in the test
+  that lists the destructive tools.
+- **Live-tested on Codeberg (Forgejo 17) and gitea.com, 5 December 2026.** In the private
+  `mcp-scratch` repos (Codeberg #6, gitea.com #5): two exclusive `kind/` labels and a milestone
+  with a due date were created; an issue was created with the milestone, `kind/bug` and a made-up
+  name, which came back in `labels_not_found`; asking for both `kind/` labels kept only
+  `kind/feature` on both forges. Re-run on gitea.com after the fix (#6): `create_issue` with
+  `kind/bug`, `kind/feature`, `area/ui` and a made-up name reported `kind/bug` in
+  `labels_excluded` and the made-up name in `labels_not_found`, and `edit_issue` with the two
+  `kind/` labels in reverse order still kept `kind/feature` and reported `kind/bug`; `list_issues`
+  found the issue by milestone title; a label was renamed, recoloured, had its description
+  removed and was archived; the milestone was renamed, moved and closed with its open count
+  right; deleting the label and the milestone took both off the issue. On reads,
+  `forgejo/forgejo` listed 107 repository labels and 17 organization labels, with the archived
+  and exclusive flags, and `gitea/tea` 32 labels.
+
 ## Error handling
 
 `ApiError`s map to MCP errors in `mcp_core::to_mcp`, keyed off `ApiError::is_caller_error`:
@@ -1458,7 +1521,7 @@ what the instance-naming rule was reaching for.
 
 ### Toolsets
 
-A server lists every tool today: 67 of them, about 90 KB of listing (roughly 22,500 tokens),
+A server lists every tool today: 75 of them, about 99 KB of listing (roughly 25,000 tokens),
 and twice that across the two servers. Directory reviews (Glama) call that too many, and some
 clients cap how many tools they will load across all their servers. Under forges, a server
 starts lean and takes on groups of tools as the work calls for them, and remembers what it was
@@ -1472,7 +1535,7 @@ The groups are the ones the README already sorts the tools into:
 | `repositories` | `list_my_repos`, `search_repos`, `get_repo`, `create_repo`, `edit_repo`, `delete_repo`, `migrate_repo` |
 | `files` | `get_repo_tree`, `get_file_contents`, `create_or_update_file`, `delete_file` |
 | `branches` | branches, protections and commits, with their statuses |
-| `issues` | the issue tools and comments |
+| `issues` | the issue tools and comments, labels and milestones |
 | `pull_requests` | the pull-request tools, reviews and merging |
 | `actions` | workflow runs, jobs, logs, dispatch, cancel and rerun |
 | `releases` | releases and their assets |

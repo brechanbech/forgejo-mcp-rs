@@ -2883,9 +2883,19 @@ pub struct CreateIssueParams {
     /// Issue body (Markdown). Optional.
     #[serde(default)]
     pub body: Option<String>,
+    /// Label names to put on it, from `list_labels`.
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
+    /// Milestone id, from `list_milestones`.
+    #[serde(default)]
+    pub milestone: Option<i64>,
 }
 
 /// Creates an issue in `owner/repo`.
+///
+/// The forges take labels at creation only as ids, so names are put on afterwards through the
+/// labels endpoint `edit_issue` uses, and the issue is read back. A failure there is reported
+/// with the new issue's number, since the issue exists and retrying would make a second one.
 pub async fn create_issue(
     forge: &Forge,
     params: CreateIssueParams,
@@ -2895,11 +2905,40 @@ pub async fn create_issue(
     if let Some(text) = params.body {
         body.insert("body".to_owned(), Value::String(text));
     }
-    let issue = forge
+    if let Some(milestone) = params.milestone {
+        body.insert("milestone".to_owned(), Value::from(milestone));
+    }
+    let mut issue = forge
         .create_issue(&params.owner, &params.repo, &Value::Object(body))
         .await
         .map_err(to_mcp)?;
-    json_result(&issue_detail(&issue))
+    let mut outcome = LabelOutcome::default();
+    if let Some(labels) = params.labels.filter(|l| !l.is_empty()) {
+        let number = issue.get("number").and_then(Value::as_i64).unwrap_or(0);
+        let labelled = async {
+            let applied = forge
+                .replace_issue_labels(&params.owner, &params.repo, number, &labels)
+                .await?;
+            let issue = forge.get_issue(&params.owner, &params.repo, number).await?;
+            Ok::<_, ForgeError>((applied, issue))
+        };
+        let (applied, read_back) = labelled.await.map_err(|err| {
+            McpError::internal_error(
+                format!(
+                    "issue #{number} was created, but setting its labels failed: {err}. Set \
+                     them with edit_issue rather than creating the issue again."
+                ),
+                None,
+            )
+        })?;
+        outcome = labels_not_applied(&labels, &applied);
+        issue = read_back;
+    }
+    json_result(&EditedIssue {
+        issue: issue_detail(&issue),
+        labels_not_found: outcome.not_found,
+        labels_excluded: outcome.excluded,
+    })
 }
 
 /// Parameters for the `create_branch` tool.
@@ -3026,13 +3065,14 @@ pub struct EditIssueParams {
     /// Logins to assign, replacing the current assignees. An empty list unassigns everyone.
     #[serde(default)]
     pub assignees: Option<Vec<String>>,
-    /// Milestone id to set; `0` removes the milestone.
+    /// Milestone id to set, from `list_milestones`; `0` removes the milestone.
     #[serde(default)]
     pub milestone: Option<i64>,
     /// Due date as RFC 3339 (e.g. `2026-11-30T00:00:00Z`); an empty string removes it.
     #[serde(default)]
     pub due_date: Option<String>,
-    /// Label names, replacing the current labels. An empty list removes them all.
+    /// Label names (from `list_labels`), replacing the current labels. An empty list removes
+    /// them all.
     #[serde(default)]
     pub labels: Option<Vec<String>>,
 }
@@ -3074,42 +3114,83 @@ fn edit_issue_body(params: &EditIssueParams) -> Result<serde_json::Map<String, V
     Ok(body)
 }
 
-/// The requested label names the forge did not apply — the ones missing from the label list its
-/// labels endpoint answers with.
+/// The requested label names the forge did not apply, sorted by why.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LabelOutcome {
+    /// Names the repository has no label for.
+    not_found: Vec<String>,
+    /// Names that exist but lost to another requested label of the same exclusive scope.
+    excluded: Vec<String>,
+}
+
+/// The scope of a label name: everything before its last `/`, as both forges read it.
+fn label_scope(name: &str) -> Option<&str> {
+    name.rsplit_once('/').map(|(scope, _)| scope)
+}
+
+/// Sorts the requested label names the forge did not apply — the ones missing from the label
+/// list its labels endpoint answers with.
 ///
 /// Codeberg drops a label name the repository has no label for, without an error, and answers
 /// `200` with the labels it did apply (25 October 2026). Left there, a caller setting `bug` on a
 /// repository whose label is `Kind/Bug` would be told it worked.
-fn labels_not_applied(requested: &[String], applied: &Value) -> Vec<String> {
-    let applied: Vec<&str> = applied
+///
+/// Both forges also keep only one label of an exclusive scope and drop the others just as
+/// silently (5 December 2026). Request order does not pick the winner: gitea.com kept the
+/// later-created label either way round. Those exist, so they are told apart: their scope is
+/// that of an exclusive label that was applied.
+fn labels_not_applied(requested: &[String], applied: &Value) -> LabelOutcome {
+    let applied: Vec<(&str, bool)> = applied
         .as_array()
         .map(|labels| {
             labels
                 .iter()
-                .filter_map(|l| l.get("name").and_then(Value::as_str))
+                .filter_map(|l| {
+                    let name = l.get("name").and_then(Value::as_str)?;
+                    let exclusive = l.get("exclusive").and_then(Value::as_bool) == Some(true);
+                    Some((name, exclusive))
+                })
                 .collect()
         })
         .unwrap_or_default();
-    requested
-        .iter()
-        .filter(|name| !applied.contains(&name.as_str()))
-        .cloned()
-        .collect()
+    let mut outcome = LabelOutcome::default();
+    for name in requested {
+        if applied.iter().any(|(a, _)| a == name) {
+            continue;
+        }
+        let scope = label_scope(name);
+        let lost_to_scope = scope.is_some()
+            && applied
+                .iter()
+                .any(|(a, exclusive)| *exclusive && label_scope(a) == scope);
+        if lost_to_scope {
+            outcome.excluded.push(name.clone());
+        } else {
+            outcome.not_found.push(name.clone());
+        }
+    }
+    outcome
 }
 
-/// `edit_issue`'s answer: the issue in `get_issue`'s shape, plus any label names the forge did
-/// not apply.
+/// `create_issue`'s and `edit_issue`'s answer: the issue in `get_issue`'s shape, plus any label
+/// names the forge did not apply.
 #[derive(Debug, Serialize)]
 struct EditedIssue {
     #[serde(flatten)]
     issue: IssueDetail,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     labels_not_found: Vec<String>,
+    /// Labels dropped because an exclusive label of the same scope was applied: the forge keeps
+    /// one per scope. A name in that scope the repository has no label for lands here too, since
+    /// the forge's answer cannot tell the two apart.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    labels_excluded: Vec<String>,
 }
 
 /// Edits an issue, or the issue half of a pull request, in place. Labels, when given, are
 /// replaced through their own endpoint after the edit, and the issue is then read back so the
-/// answer shows them; any the forge did not apply are named in `labels_not_found`.
+/// answer shows them; any the forge did not apply are named in `labels_not_found` or
+/// `labels_excluded`.
 pub async fn edit_issue(
     forge: &Forge,
     params: EditIssueParams,
@@ -3135,13 +3216,13 @@ pub async fn edit_issue(
             .await
             .map_err(to_mcp)?;
     }
-    let mut labels_not_found = Vec::new();
+    let mut outcome = LabelOutcome::default();
     if let Some(labels) = &params.labels {
         let applied = forge
             .replace_issue_labels(&params.owner, &params.repo, params.index, labels)
             .await
             .map_err(to_mcp)?;
-        labels_not_found = labels_not_applied(labels, &applied);
+        outcome = labels_not_applied(labels, &applied);
         issue = forge
             .get_issue(&params.owner, &params.repo, params.index)
             .await
@@ -3149,7 +3230,8 @@ pub async fn edit_issue(
     }
     json_result(&EditedIssue {
         issue: issue_detail(&issue),
-        labels_not_found,
+        labels_not_found: outcome.not_found,
+        labels_excluded: outcome.excluded,
     })
 }
 
@@ -3966,6 +4048,484 @@ pub async fn sync_push_mirrors(forge: &Forge, params: RepoRef) -> Result<CallToo
         .map_err(to_mcp)?;
     json_result(&serde_json::json!({
         "sync_requested": format!("{}/{}", params.owner, params.repo),
+    }))
+}
+
+// --- labels and milestones ---
+
+/// A label addressed by its numeric id (the `id` from `list_labels`).
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct LabelRef {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Label id, from `list_labels`.
+    pub label_id: i64,
+}
+
+/// Parameters for the `create_label` tool.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct CreateLabelParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Label name. A `/` makes it scoped (`kind/bug`): the part before the last `/` is the scope.
+    pub name: String,
+    /// Colour as six hex digits, with or without `#` (`#e11d21`).
+    pub color: String,
+    /// One-line description, shown when hovering over the label.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Exclusive within its scope: an issue can carry only one label of the scope, and adding
+    /// another replaces it. Only meaningful for a scoped name. Defaults to false.
+    #[serde(default)]
+    pub exclusive: Option<bool>,
+}
+
+/// Parameters for the `edit_label` tool. Only what the caller gives is sent.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct EditLabelParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Label id, from `list_labels`.
+    pub label_id: i64,
+    /// New name. Issues carrying the label keep it under the new name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// New colour as six hex digits, with or without `#`.
+    #[serde(default)]
+    pub color: Option<String>,
+    /// New description; an empty string removes it.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Exclusive within its scope, or not.
+    #[serde(default)]
+    pub exclusive: Option<bool>,
+    /// Archive the label (hidden from the label picker; issues keep it), or unarchive it.
+    #[serde(default)]
+    pub archived: Option<bool>,
+}
+
+/// Parameters for the `list_milestones` tool.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct ListMilestonesParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// `open` (the default), `closed` or `all`.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Only milestones whose title contains this text.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// A milestone addressed by its numeric id (the `id` from `list_milestones`).
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct MilestoneRef {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Milestone id, from `list_milestones`.
+    pub milestone_id: i64,
+}
+
+/// Parameters for the `create_milestone` tool.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct CreateMilestoneParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Milestone title, e.g. `v1.0`.
+    pub title: String,
+    /// Description (Markdown).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Due date as RFC 3339, e.g. `2026-12-31T00:00:00Z`.
+    #[serde(default)]
+    pub due_on: Option<String>,
+}
+
+/// Parameters for the `edit_milestone` tool. Only what the caller gives is sent.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct EditMilestoneParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Milestone id, from `list_milestones`.
+    pub milestone_id: i64,
+    /// New title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// New description (Markdown); replaces the old one.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// New due date as RFC 3339. The forges cannot remove a due date once set.
+    #[serde(default)]
+    pub due_on: Option<String>,
+    /// `open` or `closed`.
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+/// A label as `list_labels` and the label writes report it. The raw label also carries its API
+/// URL; nothing here needs it.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct LabelSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// `#rrggbb`. The forges answer without the `#`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    exclusive: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    archived: bool,
+    /// `org` for a label the repository's organization owns; absent for the repository's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
+}
+
+fn slim_label(label: &Value, from_org: bool) -> LabelSummary {
+    LabelSummary {
+        id: label.get("id").and_then(Value::as_i64),
+        name: text_at(label, "/name"),
+        color: text_at(label, "/color").map(|c| format!("#{}", c.trim_start_matches('#'))),
+        description: text_at(label, "/description"),
+        exclusive: label.get("exclusive").and_then(Value::as_bool) == Some(true),
+        archived: label.get("is_archived").and_then(Value::as_bool) == Some(true),
+        scope: from_org.then_some("org"),
+    }
+}
+
+/// A milestone as `list_milestones` and the milestone writes report it.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct MilestoneSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_issues: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed_issues: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed_at: Option<String>,
+}
+
+fn slim_milestone(milestone: &Value) -> MilestoneSummary {
+    MilestoneSummary {
+        id: milestone.get("id").and_then(Value::as_i64),
+        title: text_at(milestone, "/title"),
+        description: text_at(milestone, "/description"),
+        state: text_at(milestone, "/state"),
+        open_issues: milestone.get("open_issues").and_then(Value::as_i64),
+        closed_issues: milestone.get("closed_issues").and_then(Value::as_i64),
+        due_on: text_at(milestone, "/due_on"),
+        closed_at: text_at(milestone, "/closed_at"),
+    }
+}
+
+/// Checks a label colour and spells it the way both forges take it, `#rrggbb` in lowercase.
+fn label_color(raw: &str) -> Result<String, McpError> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(format!("#{}", hex.to_ascii_lowercase()))
+    } else {
+        Err(McpError::invalid_params(
+            format!("color must be six hex digits, such as #e11d21, not {raw:?}"),
+            None,
+        ))
+    }
+}
+
+/// Lists a repository's labels and, when its owner is an organization, the organization's,
+/// which its issues can carry too. Both lists are short, so both are walked whole.
+pub async fn list_labels(forge: &Forge, params: RepoRef) -> Result<CallToolResult, McpError> {
+    let own = gather_all(|page, limit| {
+        Box::pin(forge.list_labels(&params.owner, &params.repo, Some(page), Some(limit)))
+    })
+    .await
+    .map_err(to_mcp)?;
+    let mut items: Vec<LabelSummary> = own.items.iter().map(|l| slim_label(l, false)).collect();
+    let mut truncated = own.truncated;
+    let mut org_labels_unread = None;
+    match gather_all(|page, limit| {
+        Box::pin(forge.list_org_labels(&params.owner, Some(page), Some(limit)))
+    })
+    .await
+    {
+        Ok(org) => {
+            items.extend(org.items.iter().map(|l| slim_label(l, true)));
+            truncated |= org.truncated;
+        }
+        // A user, not an organization: there are no organization labels to add.
+        Err(ForgeError::Status { code, .. }) if code == StatusCode::NOT_FOUND => {}
+        // A token without the organization scope; the repository's own labels still stand.
+        Err(err) => org_labels_unread = Some(err.to_string()),
+    }
+    let mut out = serde_json::json!({
+        "returned": items.len(),
+        "truncated": truncated,
+        "items": items,
+    });
+    if let Some(err) = org_labels_unread {
+        out["org_labels_unread"] = Value::String(err);
+    }
+    json_result(&out)
+}
+
+/// Creates a repository label.
+pub async fn create_label(
+    forge: &Forge,
+    params: CreateLabelParams,
+) -> Result<CallToolResult, McpError> {
+    if params.name.trim().is_empty() {
+        return Err(McpError::invalid_params(
+            "name must not be empty".to_owned(),
+            None,
+        ));
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("name".to_owned(), Value::String(params.name));
+    body.insert(
+        "color".to_owned(),
+        Value::String(label_color(&params.color)?),
+    );
+    if let Some(text) = params.description {
+        body.insert("description".to_owned(), Value::String(text));
+    }
+    if let Some(exclusive) = params.exclusive {
+        body.insert("exclusive".to_owned(), Value::Bool(exclusive));
+    }
+    let label = forge
+        .create_label(&params.owner, &params.repo, &Value::Object(body))
+        .await
+        .map_err(to_mcp)?;
+    json_result(&slim_label(&label, false))
+}
+
+/// Builds the `EditLabelOption` body: only the fields the caller gave.
+fn edit_label_body(params: &EditLabelParams) -> Result<serde_json::Map<String, Value>, McpError> {
+    let mut body = serde_json::Map::new();
+    if let Some(name) = &params.name {
+        if name.trim().is_empty() {
+            return Err(McpError::invalid_params(
+                "name must not be empty".to_owned(),
+                None,
+            ));
+        }
+        body.insert("name".to_owned(), Value::String(name.clone()));
+    }
+    if let Some(color) = &params.color {
+        body.insert("color".to_owned(), Value::String(label_color(color)?));
+    }
+    if let Some(text) = &params.description {
+        body.insert("description".to_owned(), Value::String(text.clone()));
+    }
+    if let Some(exclusive) = params.exclusive {
+        body.insert("exclusive".to_owned(), Value::Bool(exclusive));
+    }
+    if let Some(archived) = params.archived {
+        body.insert("is_archived".to_owned(), Value::Bool(archived));
+    }
+    if body.is_empty() {
+        return Err(McpError::invalid_params(
+            "nothing to change: pass at least one of name, color, description, exclusive or \
+             archived"
+                .to_owned(),
+            None,
+        ));
+    }
+    Ok(body)
+}
+
+/// Edits a repository label in place.
+pub async fn edit_label(
+    forge: &Forge,
+    params: EditLabelParams,
+) -> Result<CallToolResult, McpError> {
+    let body = edit_label_body(&params)?;
+    let label = forge
+        .edit_label(
+            &params.owner,
+            &params.repo,
+            params.label_id,
+            &Value::Object(body),
+        )
+        .await
+        .map_err(to_mcp)?;
+    json_result(&slim_label(&label, false))
+}
+
+/// Deletes a repository label. It is read first, so the answer names what went.
+pub async fn delete_label(forge: &Forge, params: LabelRef) -> Result<CallToolResult, McpError> {
+    let label = forge
+        .get_label(&params.owner, &params.repo, params.label_id)
+        .await
+        .map_err(to_mcp)?;
+    forge
+        .delete_label(&params.owner, &params.repo, params.label_id)
+        .await
+        .map_err(to_mcp)?;
+    json_result(&serde_json::json!({
+        "deleted": true,
+        "label": slim_label(&label, false),
+    }))
+}
+
+/// Checks a milestone or issue `state` against what the forges take.
+fn checked_state<'a>(state: &'a str, allowed: &[&str]) -> Result<&'a str, McpError> {
+    if allowed.contains(&state) {
+        Ok(state)
+    } else {
+        let names: Vec<String> = allowed.iter().map(|s| format!("`{s}`")).collect();
+        Err(McpError::invalid_params(
+            format!("state must be one of {}, not {state:?}", names.join(", ")),
+            None,
+        ))
+    }
+}
+
+/// Lists a repository's milestones, walking every page.
+pub async fn list_milestones(
+    forge: &Forge,
+    params: ListMilestonesParams,
+) -> Result<CallToolResult, McpError> {
+    let state = params
+        .state
+        .as_deref()
+        .map(|s| checked_state(s, &["open", "closed", "all"]))
+        .transpose()?;
+    let all = gather_all(|page, limit| {
+        Box::pin(forge.list_milestones(
+            &params.owner,
+            &params.repo,
+            state,
+            params.name.as_deref(),
+            Some(page),
+            Some(limit),
+        ))
+    })
+    .await
+    .map_err(to_mcp)?;
+    let items: Vec<MilestoneSummary> = all.items.iter().map(slim_milestone).collect();
+    gathered_result(&items, all.total, all.truncated)
+}
+
+/// Creates a milestone.
+pub async fn create_milestone(
+    forge: &Forge,
+    params: CreateMilestoneParams,
+) -> Result<CallToolResult, McpError> {
+    if params.title.trim().is_empty() {
+        return Err(McpError::invalid_params(
+            "title must not be empty".to_owned(),
+            None,
+        ));
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("title".to_owned(), Value::String(params.title));
+    if let Some(text) = params.description {
+        body.insert("description".to_owned(), Value::String(text));
+    }
+    if let Some(due) = params.due_on {
+        body.insert("due_on".to_owned(), Value::String(due));
+    }
+    let milestone = forge
+        .create_milestone(&params.owner, &params.repo, &Value::Object(body))
+        .await
+        .map_err(to_mcp)?;
+    json_result(&slim_milestone(&milestone))
+}
+
+/// Builds the `EditMilestoneOption` body: only the fields the caller gave.
+fn edit_milestone_body(
+    params: &EditMilestoneParams,
+) -> Result<serde_json::Map<String, Value>, McpError> {
+    let mut body = serde_json::Map::new();
+    if let Some(title) = &params.title {
+        if title.trim().is_empty() {
+            return Err(McpError::invalid_params(
+                "title must not be empty".to_owned(),
+                None,
+            ));
+        }
+        body.insert("title".to_owned(), Value::String(title.clone()));
+    }
+    if let Some(text) = &params.description {
+        body.insert("description".to_owned(), Value::String(text.clone()));
+    }
+    if let Some(due) = &params.due_on {
+        body.insert("due_on".to_owned(), Value::String(due.clone()));
+    }
+    if let Some(state) = &params.state {
+        let state = checked_state(state, &["open", "closed"])?;
+        body.insert("state".to_owned(), Value::String(state.to_owned()));
+    }
+    if body.is_empty() {
+        return Err(McpError::invalid_params(
+            "nothing to change: pass at least one of title, description, due_on or state"
+                .to_owned(),
+            None,
+        ));
+    }
+    Ok(body)
+}
+
+/// Edits a milestone in place; `state` closes or reopens it.
+pub async fn edit_milestone(
+    forge: &Forge,
+    params: EditMilestoneParams,
+) -> Result<CallToolResult, McpError> {
+    let body = edit_milestone_body(&params)?;
+    let milestone = forge
+        .edit_milestone(
+            &params.owner,
+            &params.repo,
+            params.milestone_id,
+            &Value::Object(body),
+        )
+        .await
+        .map_err(to_mcp)?;
+    json_result(&slim_milestone(&milestone))
+}
+
+/// Deletes a milestone. It is read first, so the answer names what went and how many issues
+/// it held.
+pub async fn delete_milestone(
+    forge: &Forge,
+    params: MilestoneRef,
+) -> Result<CallToolResult, McpError> {
+    let milestone = forge
+        .get_milestone(&params.owner, &params.repo, params.milestone_id)
+        .await
+        .map_err(to_mcp)?;
+    forge
+        .delete_milestone(&params.owner, &params.repo, params.milestone_id)
+        .await
+        .map_err(to_mcp)?;
+    json_result(&serde_json::json!({
+        "deleted": true,
+        "milestone": slim_milestone(&milestone),
     }))
 }
 
@@ -5908,15 +6468,36 @@ mod tests {
     fn labels_the_forge_did_not_apply_are_named() {
         let requested = vec!["bug".to_owned(), "Kind/Docs".to_owned()];
         let applied = serde_json::json!([{ "id": 7, "name": "Kind/Docs", "color": "aaaaaa" }]);
-        assert_eq!(labels_not_applied(&requested, &applied), ["bug"]);
+        assert_eq!(labels_not_applied(&requested, &applied).not_found, ["bug"]);
         // Codeberg's answer when none matched.
         assert_eq!(
-            labels_not_applied(&requested, &serde_json::json!([])),
+            labels_not_applied(&requested, &serde_json::json!([])).not_found,
             ["bug", "Kind/Docs"]
         );
         assert_eq!(
             labels_not_applied(&[], &serde_json::json!([])),
-            Vec::<String>::new()
+            LabelOutcome::default()
+        );
+    }
+
+    /// Both forges keep one label of an exclusive scope and drop the others,
+    /// which exist, so those must not be reported missing (5 December 2026). A name in that
+    /// scope the repository lacks is indistinguishable from the answer and counts as excluded.
+    #[test]
+    fn a_label_lost_to_its_exclusive_scope_is_not_called_missing() {
+        let requested: Vec<String> = ["kind/bug", "kind/feature", "area/ui", "area/db", "bug"]
+            .map(ToOwned::to_owned)
+            .to_vec();
+        let applied = serde_json::json!([
+            { "name": "kind/feature", "exclusive": true },
+            { "name": "area/ui", "exclusive": false },
+        ]);
+        assert_eq!(
+            labels_not_applied(&requested, &applied),
+            LabelOutcome {
+                not_found: vec!["area/db".to_owned(), "bug".to_owned()],
+                excluded: vec!["kind/bug".to_owned()],
+            }
         );
     }
 
@@ -8034,11 +8615,11 @@ mod review_tests {
     use std::net::TcpListener;
 
     /// One request as the stub server saw it: the request line and the body.
-    type Seen = (String, String);
+    pub(super) type Seen = (String, String);
 
     /// Serves `replies` in order on a loopback port, one connection each, and records what it
     /// was sent. A reply is a status and a body; an empty body is sent with no content type.
-    fn stub(replies: Vec<(u16, Value)>) -> (Forge, std::thread::JoinHandle<Vec<Seen>>) {
+    pub(super) fn stub(replies: Vec<(u16, Value)>) -> (Forge, std::thread::JoinHandle<Vec<Seen>>) {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/", socket.local_addr().unwrap());
         let forge = Forge::new(&url::Url::parse(&base).unwrap(), "write-token").unwrap();
@@ -8084,16 +8665,16 @@ mod review_tests {
         (forge, server)
     }
 
-    fn body_of(seen: &Seen) -> Value {
+    pub(super) fn body_of(seen: &Seen) -> Value {
         serde_json::from_str(&seen.1).unwrap()
     }
 
-    fn text(result: &CallToolResult) -> Value {
+    pub(super) fn text(result: &CallToolResult) -> Value {
         serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
     }
 
     /// A forge that nothing answers at: for refusals that must come before any request.
-    fn unreachable() -> Forge {
+    pub(super) fn unreachable() -> Forge {
         Forge::new(&url::Url::parse("http://127.0.0.1:9/").unwrap(), "t").unwrap()
     }
 
@@ -8736,5 +9317,433 @@ mod download_tests {
                 .unwrap_err();
             assert!(err.message.contains(expected), "{extra}: {}", err.message);
         }
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::review_tests::{body_of, stub, text, unreachable};
+    use super::*;
+
+    fn params<T: serde::de::DeserializeOwned>(value: Value) -> T {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_label_colour_is_six_hex_digits_spelled_with_a_hash() {
+        assert_eq!(label_color("#E11D21").unwrap(), "#e11d21");
+        assert_eq!(label_color(" 00ff7f ").unwrap(), "#00ff7f");
+        for bad in ["red", "#fff", "12345g", "#1234567", ""] {
+            let err = label_color(bad).unwrap_err();
+            assert!(
+                err.message.contains("six hex digits"),
+                "{bad}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_label_is_slimmed_with_its_colour_and_flags() {
+        let raw = serde_json::json!({
+            "id": 2, "name": "kind/x", "color": "00ff00", "description": "",
+            "exclusive": true, "is_archived": true, "url": "https://x/labels/2",
+        });
+        assert_eq!(
+            serde_json::to_value(slim_label(&raw, false)).unwrap(),
+            serde_json::json!({
+                "id": 2, "name": "kind/x", "color": "#00ff00",
+                "exclusive": true, "archived": true,
+            })
+        );
+        let plain = serde_json::json!({ "id": 1, "name": "bug", "color": "#ee0701" });
+        assert_eq!(
+            serde_json::to_value(slim_label(&plain, true)).unwrap(),
+            serde_json::json!({ "id": 1, "name": "bug", "color": "#ee0701", "scope": "org" })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_users_repository_lists_its_own_labels_only() {
+        let (forge, server) = stub(vec![
+            (
+                200,
+                serde_json::json!([
+                    { "id": 1, "name": "bug", "color": "ee0701" },
+                    { "id": 2, "name": "docs", "color": "0000ff", "description": "Documentation" },
+                ]),
+            ),
+            (200, serde_json::json!([])),
+            (404, serde_json::json!({ "message": "GetOrgByName" })),
+        ]);
+        let out = text(
+            &list_labels(
+                &forge,
+                params(serde_json::json!({ "owner": "o", "repo": "r" })),
+            )
+            .await
+            .unwrap(),
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen[0].0,
+            "GET /api/v1/repos/o/r/labels?page=1&limit=50 HTTP/1.1"
+        );
+        assert_eq!(
+            seen[2].0,
+            "GET /api/v1/orgs/o/labels?page=1&limit=50 HTTP/1.1"
+        );
+        assert_eq!(out["returned"], 2);
+        assert_eq!(out["items"][1]["description"], "Documentation");
+        assert!(out.get("org_labels_unread").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_organizations_labels_are_listed_after_the_repositorys() {
+        let (forge, server) = stub(vec![
+            (200, serde_json::json!([])),
+            (
+                200,
+                serde_json::json!([{ "id": 9, "name": "org-wide", "color": "123456" }]),
+            ),
+            (200, serde_json::json!([])),
+        ]);
+        let out = text(
+            &list_labels(
+                &forge,
+                params(serde_json::json!({ "owner": "o", "repo": "r" })),
+            )
+            .await
+            .unwrap(),
+        );
+        server.join().unwrap();
+        assert_eq!(
+            out["items"],
+            serde_json::json!([{ "id": 9, "name": "org-wide", "color": "#123456", "scope": "org" }])
+        );
+    }
+
+    #[tokio::test]
+    async fn organization_labels_a_token_cannot_read_do_not_hide_the_repositorys() {
+        let (forge, server) = stub(vec![
+            (
+                200,
+                serde_json::json!([{ "id": 1, "name": "bug", "color": "ee0701" }]),
+            ),
+            (200, serde_json::json!([])),
+            (
+                403,
+                serde_json::json!({ "message": "token does not have scope read:organization" }),
+            ),
+        ]);
+        let out = text(
+            &list_labels(
+                &forge,
+                params(serde_json::json!({ "owner": "o", "repo": "r" })),
+            )
+            .await
+            .unwrap(),
+        );
+        server.join().unwrap();
+        assert_eq!(out["returned"], 1);
+        assert!(
+            out["org_labels_unread"]
+                .as_str()
+                .unwrap()
+                .contains("read:organization"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn creating_a_label_sends_the_colour_with_a_hash() {
+        let (forge, server) = stub(vec![(
+            201,
+            serde_json::json!({ "id": 5, "name": "kind/bug", "color": "e11d21", "exclusive": true }),
+        )]);
+        let out = text(
+            &create_label(
+                &forge,
+                params(serde_json::json!({
+                    "owner": "o", "repo": "r", "name": "kind/bug", "color": "E11D21",
+                    "exclusive": true,
+                })),
+            )
+            .await
+            .unwrap(),
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0].0, "POST /api/v1/repos/o/r/labels HTTP/1.1");
+        assert_eq!(
+            body_of(&seen[0]),
+            serde_json::json!({ "name": "kind/bug", "color": "#e11d21", "exclusive": true })
+        );
+        assert_eq!(out["color"], "#e11d21");
+    }
+
+    #[tokio::test]
+    async fn a_bad_label_is_refused_before_any_request() {
+        for bad in [
+            serde_json::json!({ "owner": "o", "repo": "r", "name": "bug", "color": "red" }),
+            serde_json::json!({ "owner": "o", "repo": "r", "name": " ", "color": "#ee0701" }),
+        ] {
+            assert!(create_label(&unreachable(), params(bad)).await.is_err());
+        }
+    }
+
+    #[test]
+    fn a_label_edit_sends_only_what_was_given() {
+        let edit: EditLabelParams = params(serde_json::json!({
+            "owner": "o", "repo": "r", "label_id": 5, "archived": true, "description": "",
+        }));
+        assert_eq!(
+            Value::Object(edit_label_body(&edit).unwrap()),
+            serde_json::json!({ "is_archived": true, "description": "" })
+        );
+        let empty: EditLabelParams =
+            params(serde_json::json!({ "owner": "o", "repo": "r", "label_id": 5 }));
+        assert!(
+            edit_label_body(&empty)
+                .unwrap_err()
+                .message
+                .contains("nothing to change")
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_label_names_the_label_that_went() {
+        let (forge, server) = stub(vec![
+            (
+                200,
+                serde_json::json!({ "id": 5, "name": "wontfix", "color": "ffffff" }),
+            ),
+            (204, Value::Null),
+        ]);
+        let out = text(
+            &delete_label(
+                &forge,
+                params(serde_json::json!({ "owner": "o", "repo": "r", "label_id": 5 })),
+            )
+            .await
+            .unwrap(),
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0].0, "GET /api/v1/repos/o/r/labels/5 HTTP/1.1");
+        assert_eq!(seen[1].0, "DELETE /api/v1/repos/o/r/labels/5 HTTP/1.1");
+        assert_eq!(out["deleted"], true);
+        assert_eq!(out["label"]["name"], "wontfix");
+    }
+
+    #[tokio::test]
+    async fn milestones_are_listed_by_state_and_name() {
+        let (forge, server) = stub(vec![
+            (
+                200,
+                serde_json::json!([{
+                    "id": 3, "title": "v1.0", "description": "", "state": "closed",
+                    "open_issues": 0, "closed_issues": 4, "due_on": "2026-12-31T23:59:59Z",
+                    "closed_at": "2026-12-01T10:00:00Z", "created_at": "2026-11-01T10:00:00Z",
+                }]),
+            ),
+            (200, serde_json::json!([])),
+        ]);
+        let out = text(
+            &list_milestones(
+                &forge,
+                params(serde_json::json!({
+                    "owner": "o", "repo": "r", "state": "all", "name": "v1",
+                })),
+            )
+            .await
+            .unwrap(),
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen[0].0,
+            "GET /api/v1/repos/o/r/milestones?page=1&limit=50&state=all&name=v1 HTTP/1.1"
+        );
+        assert_eq!(
+            out["items"],
+            serde_json::json!([{
+                "id": 3, "title": "v1.0", "state": "closed", "open_issues": 0,
+                "closed_issues": 4, "due_on": "2026-12-31T23:59:59Z",
+                "closed_at": "2026-12-01T10:00:00Z",
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_milestone_state_the_forges_do_not_know_is_refused() {
+        let err = list_milestones(
+            &unreachable(),
+            params(serde_json::json!({ "owner": "o", "repo": "r", "state": "done" })),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains("`open`, `closed`, `all`"),
+            "{}",
+            err.message
+        );
+        let edit: EditMilestoneParams = params(serde_json::json!({
+            "owner": "o", "repo": "r", "milestone_id": 3, "state": "all",
+        }));
+        assert!(edit_milestone_body(&edit).is_err());
+    }
+
+    #[tokio::test]
+    async fn creating_a_milestone_sends_what_was_given() {
+        let (forge, server) = stub(vec![(
+            201,
+            serde_json::json!({ "id": 4, "title": "v2.0", "state": "open", "open_issues": 0 }),
+        )]);
+        let out = text(
+            &create_milestone(
+                &forge,
+                params(serde_json::json!({
+                    "owner": "o", "repo": "r", "title": "v2.0",
+                    "due_on": "2027-03-01T00:00:00Z",
+                })),
+            )
+            .await
+            .unwrap(),
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0].0, "POST /api/v1/repos/o/r/milestones HTTP/1.1");
+        assert_eq!(
+            body_of(&seen[0]),
+            serde_json::json!({ "title": "v2.0", "due_on": "2027-03-01T00:00:00Z" })
+        );
+        assert_eq!(out["id"], 4);
+    }
+
+    #[tokio::test]
+    async fn closing_a_milestone_sends_its_state_alone() {
+        let (forge, server) = stub(vec![(
+            200,
+            serde_json::json!({ "id": 3, "title": "v1.0", "state": "closed" }),
+        )]);
+        edit_milestone(
+            &forge,
+            params(serde_json::json!({
+                "owner": "o", "repo": "r", "milestone_id": 3, "state": "closed",
+            })),
+        )
+        .await
+        .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0].0, "PATCH /api/v1/repos/o/r/milestones/3 HTTP/1.1");
+        assert_eq!(body_of(&seen[0]), serde_json::json!({ "state": "closed" }));
+        let empty: EditMilestoneParams =
+            params(serde_json::json!({ "owner": "o", "repo": "r", "milestone_id": 3 }));
+        assert!(edit_milestone_body(&empty).is_err());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_milestone_names_it_and_its_issues() {
+        let (forge, server) = stub(vec![
+            (
+                200,
+                serde_json::json!({ "id": 3, "title": "v1.0", "open_issues": 2, "closed_issues": 5 }),
+            ),
+            (204, Value::Null),
+        ]);
+        let out = text(
+            &delete_milestone(
+                &forge,
+                params(serde_json::json!({ "owner": "o", "repo": "r", "milestone_id": 3 })),
+            )
+            .await
+            .unwrap(),
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(seen[1].0, "DELETE /api/v1/repos/o/r/milestones/3 HTTP/1.1");
+        assert_eq!(out["milestone"]["open_issues"], 2);
+    }
+
+    #[tokio::test]
+    async fn an_issue_is_created_with_its_milestone_then_labelled_by_name() {
+        let (forge, server) = stub(vec![
+            (
+                201,
+                serde_json::json!({ "number": 7, "title": "t", "milestone": { "title": "v1.0" } }),
+            ),
+            (200, serde_json::json!([{ "id": 1, "name": "bug" }])),
+            (
+                200,
+                serde_json::json!({
+                    "number": 7, "title": "t", "labels": [{ "name": "bug" }],
+                    "milestone": { "title": "v1.0" },
+                }),
+            ),
+        ]);
+        let out = text(
+            &create_issue(
+                &forge,
+                params(serde_json::json!({
+                    "owner": "o", "repo": "r", "title": "t", "milestone": 3,
+                    "labels": ["bug", "Kind/Nope"],
+                })),
+            )
+            .await
+            .unwrap(),
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(
+            body_of(&seen[0]),
+            serde_json::json!({ "title": "t", "milestone": 3 })
+        );
+        assert_eq!(seen[1].0, "PUT /api/v1/repos/o/r/issues/7/labels HTTP/1.1");
+        assert_eq!(
+            body_of(&seen[1]),
+            serde_json::json!({ "labels": ["bug", "Kind/Nope"] })
+        );
+        assert_eq!(seen[2].0, "GET /api/v1/repos/o/r/issues/7 HTTP/1.1");
+        assert_eq!(out["labels"], serde_json::json!(["bug"]));
+        assert_eq!(out["milestone"], "v1.0");
+        assert_eq!(out["labels_not_found"], serde_json::json!(["Kind/Nope"]));
+    }
+
+    #[tokio::test]
+    async fn an_issue_without_labels_takes_one_request() {
+        let (forge, server) = stub(vec![(
+            201,
+            serde_json::json!({ "number": 8, "title": "t" }),
+        )]);
+        let out = text(
+            &create_issue(
+                &forge,
+                params(
+                    serde_json::json!({ "owner": "o", "repo": "r", "title": "t", "labels": [] }),
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(out["number"], 8);
+        assert!(out.get("labels_not_found").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_labelling_failure_says_the_issue_exists() {
+        let (forge, server) = stub(vec![
+            (201, serde_json::json!({ "number": 9, "title": "t" })),
+            (500, serde_json::json!({ "message": "boom" })),
+        ]);
+        let err = create_issue(
+            &forge,
+            params(
+                serde_json::json!({ "owner": "o", "repo": "r", "title": "t", "labels": ["bug"] }),
+            ),
+        )
+        .await
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            err.message.contains("issue #9 was created"),
+            "{}",
+            err.message
+        );
     }
 }

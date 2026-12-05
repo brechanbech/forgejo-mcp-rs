@@ -485,6 +485,32 @@ impl ForgejoMcp {
         tools::list_issue_comments(&self.forgejo, params).await
     }
 
+    /// Lists a repository's labels, with its organization's.
+    #[tool(
+        title = "List labels",
+        annotations(read_only_hint = true, open_world_hint = true),
+        description = "List the labels issues and pull requests in a repository (owner/repo) can carry: its own, and its organization's when the owner is one (marked scope=org). Each is {id, name, color, description, exclusive, archived}; exclusive means one label per scope (the part of the name before the last `/`). Names are what create_issue and edit_issue take; ids are what edit_label and delete_label take, and work on the repository's own labels only."
+    )]
+    async fn list_labels(
+        &self,
+        Parameters(params): Parameters<tools::RepoRef>,
+    ) -> Result<CallToolResult, McpError> {
+        tools::list_labels(&self.forgejo, params).await
+    }
+
+    /// Lists a repository's milestones.
+    #[tool(
+        title = "List milestones",
+        annotations(read_only_hint = true, open_world_hint = true),
+        description = "List a repository's milestones (owner/repo): open ones unless state is closed or all; name keeps those whose title contains it. Each is {id, title, description, state, open_issues, closed_issues, due_on, closed_at}. The id is what create_issue and edit_issue take as milestone, and what edit_milestone and delete_milestone take; list_issues filters by milestone title."
+    )]
+    async fn list_milestones(
+        &self,
+        Parameters(params): Parameters<tools::ListMilestonesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        tools::list_milestones(&self.forgejo, params).await
+    }
+
     /// Lists the reviews on a pull request.
     #[tool(
         title = "List pull request reviews",
@@ -817,7 +843,7 @@ impl ForgejoMcp {
             idempotent_hint = false,
             open_world_hint = true
         ),
-        description = "Create an issue in a repository (owner/repo/title, optional body; requires write mode). Answers with the new issue in get_issue's shape; its `number` addresses it from then on."
+        description = "Create an issue in a repository (owner/repo/title; requires write mode), optionally with a body, labels (names, from list_labels) and milestone (id, from list_milestones). Answers with the new issue in get_issue's shape; its `number` addresses it from then on. Label names the repository has no label for are listed in `labels_not_found`, and those dropped because an exclusive scope (kind/…) keeps only one label in `labels_excluded`, as edit_issue does. Not idempotent: calling twice makes two issues."
     )]
     async fn create_issue(
         &self,
@@ -905,7 +931,7 @@ impl ForgejoMcp {
             idempotent_hint = true,
             open_world_hint = true
         ),
-        description = "Edit an issue in place (owner/repo/index; requires write mode): close or reopen it with state (open/closed), or change its title, body, assignees (logins), milestone (id; 0 removes it), due_date (RFC 3339; empty removes it) or labels (names). Only the fields you pass change; title, body, assignees and labels replace what was there. Labels are matched by exact name, and any the repository has no label for are listed in `labels_not_found` rather than silently dropped. Works on a pull request's number too, so state=closed closes a pull request without merging it. Answers with the issue in get_issue's shape."
+        description = "Edit an issue in place (owner/repo/index; requires write mode): close or reopen it with state (open/closed), or change its title, body, assignees (logins), milestone (id; 0 removes it), due_date (RFC 3339; empty removes it) or labels (names). Only the fields you pass change; title, body, assignees and labels replace what was there. Labels are matched by exact name, and any the repository has no label for are listed in `labels_not_found` rather than silently dropped. An exclusive scope (kind/…) keeps only one label; the others are listed in `labels_excluded`. Works on a pull request's number too, so state=closed closes a pull request without merging it. Answers with the issue in get_issue's shape."
     )]
     async fn edit_issue(
         &self,
@@ -913,6 +939,138 @@ impl ForgejoMcp {
     ) -> Result<CallToolResult, McpError> {
         let client = self.write_client()?;
         let mut result = tools::edit_issue(client, params).await?;
+        self.extend_window();
+        result.content.push(ContentBlock::text(self.window_note()));
+        Ok(result)
+    }
+
+    /// Creates a repository label.
+    #[tool(
+        title = "Create a label",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        ),
+        description = "Create a label in a repository (owner/repo/name/color; requires write mode). color is six hex digits, with or without #. A `/` in the name makes it scoped (kind/bug), and exclusive=true then lets an issue carry only one label of that scope. Answers with the label in list_labels' shape. Not idempotent: check list_labels first, since a second call may make a second label of the same name."
+    )]
+    async fn create_label(
+        &self,
+        Parameters(params): Parameters<tools::CreateLabelParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.write_client()?;
+        let mut result = tools::create_label(client, params).await?;
+        self.extend_window();
+        result.content.push(ContentBlock::text(self.window_note()));
+        Ok(result)
+    }
+
+    /// Edits a repository label in place.
+    #[tool(
+        title = "Edit a label",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        ),
+        description = "Edit a repository label in place by label_id from list_labels (requires write mode): name, color, description (empty removes it), exclusive, archived (hidden from the label picker; issues keep it). Only the fields you pass change. A rename carries over to every issue that has the label. Organization labels cannot be edited here."
+    )]
+    async fn edit_label(
+        &self,
+        Parameters(params): Parameters<tools::EditLabelParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.write_client()?;
+        let mut result = tools::edit_label(client, params).await?;
+        self.extend_window();
+        result.content.push(ContentBlock::text(self.window_note()));
+        Ok(result)
+    }
+
+    /// Deletes a repository label.
+    #[tool(
+        title = "Delete a label",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        ),
+        description = "Delete a repository label by label_id from list_labels (requires write mode). It comes off every issue and pull request that has it, and recreating it does not put it back; to retire a label but keep it on old issues, archive it with edit_label instead. Answers with the label that was deleted."
+    )]
+    async fn delete_label(
+        &self,
+        Parameters(params): Parameters<tools::LabelRef>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.write_client()?;
+        let mut result = tools::delete_label(client, params).await?;
+        self.extend_window();
+        result.content.push(ContentBlock::text(self.window_note()));
+        Ok(result)
+    }
+
+    /// Creates a milestone.
+    #[tool(
+        title = "Create a milestone",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        ),
+        description = "Create a milestone in a repository (owner/repo/title, optional description and due_on as RFC 3339; requires write mode). Answers with the milestone in list_milestones' shape; its id is what create_issue and edit_issue take. Not idempotent: check list_milestones (state=all) first."
+    )]
+    async fn create_milestone(
+        &self,
+        Parameters(params): Parameters<tools::CreateMilestoneParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.write_client()?;
+        let mut result = tools::create_milestone(client, params).await?;
+        self.extend_window();
+        result.content.push(ContentBlock::text(self.window_note()));
+        Ok(result)
+    }
+
+    /// Edits a milestone in place, or closes or reopens it.
+    #[tool(
+        title = "Edit a milestone",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        ),
+        description = "Edit a milestone in place by milestone_id from list_milestones (requires write mode): title, description, due_on (RFC 3339), or state (open/closed) to close or reopen it. Only the fields you pass change. A due date can be moved but not removed; the forges have no way to unset it."
+    )]
+    async fn edit_milestone(
+        &self,
+        Parameters(params): Parameters<tools::EditMilestoneParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.write_client()?;
+        let mut result = tools::edit_milestone(client, params).await?;
+        self.extend_window();
+        result.content.push(ContentBlock::text(self.window_note()));
+        Ok(result)
+    }
+
+    /// Deletes a milestone.
+    #[tool(
+        title = "Delete a milestone",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        ),
+        description = "Delete a milestone by milestone_id from list_milestones (requires write mode). Its issues and pull requests stay, without a milestone; to finish a milestone but keep the grouping, close it with edit_milestone instead. Answers with the milestone that was deleted, with its issue counts."
+    )]
+    async fn delete_milestone(
+        &self,
+        Parameters(params): Parameters<tools::MilestoneRef>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.write_client()?;
+        let mut result = tools::delete_milestone(client, params).await?;
         self.extend_window();
         result.content.push(ContentBlock::text(self.window_note()));
         Ok(result)
@@ -1463,6 +1621,11 @@ impl ServerHandler for ForgejoMcp {
              list_release_assets) with the read token and no write mode: images come back as \
              images, short text as text, and anything else is saved under the server's \
              FORGEJO_DOWNLOAD_ROOT — refused when that is unset. \
+             Labels and milestones: list_labels and list_milestones are read-only and give the \
+             names and ids create_issue and edit_issue take; create_, edit_ and delete_label \
+             and create_, edit_ and delete_milestone require write mode. Deleting a label takes \
+             it off every issue, so archive it with edit_label to retire it; close a milestone \
+             with edit_milestone rather than deleting it. \
              Actions (CI), on both forges: list_workflow_runs, get_workflow_run, \
              list_workflow_jobs and get_job_log are read-only. Forgejo and Gitea share almost no field names in a \
              workflow run, so list_workflow_runs translates both onto one shape of its own \
@@ -1684,12 +1847,16 @@ mod tests {
                 "create_or_update_file",
                 "delete_branch",
                 "delete_file",
+                "delete_label",
+                "delete_milestone",
                 "delete_pull_request_review",
                 "delete_push_mirror",
                 "delete_release_asset",
                 "delete_repo",
                 "dismiss_pull_request_review",
                 "edit_issue",
+                "edit_label",
+                "edit_milestone",
                 "edit_release",
                 "edit_repo",
                 "merge_pull_request",
