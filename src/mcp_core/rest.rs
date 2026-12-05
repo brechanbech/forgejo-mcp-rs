@@ -6,7 +6,7 @@
 //! [`Zeroizing`] string and wiped on drop, and the `Authorization` header is marked sensitive so
 //! it never lands in logs.
 
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_RANGE, HeaderValue, RANGE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, HeaderValue, RANGE};
 use reqwest::{Client, Method, RequestBuilder, multipart};
 use serde_json::Value;
 use url::Url;
@@ -41,6 +41,9 @@ pub struct RestClient {
     api_root: Url,
     /// The prefix, kept so [`RestClient::base_url`] can strip it back off for display.
     api_prefix: String,
+    /// The instance root, with a trailing slash — where the web routes live, e.g. the
+    /// `attachments/{uuid}` downloads [`RestClient::get_web_bytes`] fetches.
+    web_root: Url,
     /// API token, zeroized on drop.
     token: Zeroizing<String>,
 }
@@ -65,6 +68,23 @@ pub struct ByteRange {
     /// The whole document's length, when known: from `Content-Range` on a `206`, or the body
     /// itself on a `200`. `None` only when a `206` reports the length as `*`.
     pub total: Option<u64>,
+}
+
+/// What a capped download ([`RestClient::get_web_bytes`]) came to.
+#[derive(Debug)]
+pub enum Download {
+    /// The whole body, within the cap.
+    Complete {
+        /// The bytes served.
+        bytes: Vec<u8>,
+        /// The `Content-Type` the server sent, if any.
+        content_type: Option<String>,
+    },
+    /// The body is over the cap, so it was not read (or not read further).
+    TooLarge {
+        /// Its `Content-Length`, when the server sent one.
+        length: Option<u64>,
+    },
 }
 
 /// Reads `(start, total)` from a `Content-Range` value such as `bytes 41895-42394/42395`.
@@ -116,6 +136,7 @@ impl RestClient {
         Ok(Self {
             http,
             api_root,
+            web_root: base,
             api_prefix: cfg.api_prefix.to_owned(),
             token: Zeroizing::new(cfg.token.to_owned()),
         })
@@ -138,21 +159,81 @@ impl RestClient {
             .join(path)
             .map_err(|e| ApiError::Config(format!("invalid request path {path}: {e}")))?;
 
-        // Build the auth header per request and mark it sensitive so reqwest keeps it out of any
-        // debug output. The persistent copy lives in `self.token` and is zeroized on drop.
-        let mut auth = HeaderValue::from_str(&format!("token {}", self.token.as_str()))
-            .map_err(|e| ApiError::Config(format!("invalid token: {e}")))?;
-        auth.set_sensitive(true);
-
         let mut req = self
             .http
             .request(method, url)
-            .header(AUTHORIZATION, auth)
+            .header(AUTHORIZATION, self.auth_header()?)
             .header(ACCEPT, accept);
         if !query.is_empty() {
             req = req.query(query);
         }
         Ok(req)
+    }
+
+    /// The `Authorization` header, built per request and marked sensitive so reqwest keeps it
+    /// out of any debug output. The persistent copy lives in `self.token` and is zeroized on
+    /// drop.
+    fn auth_header(&self) -> Result<HeaderValue, ApiError> {
+        let mut auth = HeaderValue::from_str(&format!("token {}", self.token.as_str()))
+            .map_err(|e| ApiError::Config(format!("invalid token: {e}")))?;
+        auth.set_sensitive(true);
+        Ok(auth)
+    }
+
+    /// `GET` of a web route under the instance root — not the API — returning its raw bytes,
+    /// read no further than `max_bytes`.
+    ///
+    /// For attachment downloads: the API describes an attachment but serves its bytes only at
+    /// `/attachments/{uuid}`, a web route that both forges also authenticate by API token. The
+    /// path is joined onto this client's own instance, never taken from a URL a response
+    /// supplied, so the token goes nowhere else; and reqwest drops the `Authorization` header
+    /// if a redirect leaves the host (as one to an object store would).
+    ///
+    /// A body over `max_bytes` is reported as [`Download::TooLarge`] rather than read: up front
+    /// from `Content-Length` when the server sends one, otherwise as soon as the stream passes
+    /// the cap.
+    ///
+    /// # Errors
+    /// Propagates transport and non-2xx ([`ApiError::Status`]) failures.
+    pub async fn get_web_bytes(&self, path: &str, max_bytes: u64) -> Result<Download, ApiError> {
+        let url = self
+            .web_root
+            .join(path)
+            .map_err(|e| ApiError::Config(format!("invalid request path {path}: {e}")))?;
+        let mut resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.auth_header()?)
+            .header(ACCEPT, "*/*")
+            .send()
+            .await
+            .map_err(ApiError::Transport)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let bytes = resp.bytes().await.map_err(ApiError::Transport)?;
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            return Err(ApiError::Status { code: status, body });
+        }
+        let length = resp.content_length();
+        if length.is_some_and(|n| n > max_bytes) {
+            return Ok(Download::TooLarge { length });
+        }
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(ApiError::Transport)? {
+            if (bytes.len() + chunk.len()) as u64 > max_bytes {
+                return Ok(Download::TooLarge { length });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Download::Complete {
+            bytes,
+            content_type,
+        })
     }
 
     /// Sends a prepared request and returns `(status-checked body bytes, total-count header)`.

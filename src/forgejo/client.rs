@@ -9,7 +9,7 @@
 //! Errors funnel through [`crate::mcp_core::ApiError`], re-exported here as [`ForgeError`] for the
 //! existing call sites.
 
-use crate::mcp_core::{ByteRange, RestClient, RestConfig, paging};
+use crate::mcp_core::{ByteRange, Download, RestClient, RestConfig, paging};
 use serde_json::Value;
 use std::sync::OnceLock;
 use url::Url;
@@ -1040,6 +1040,49 @@ impl Forge {
             .await
     }
 
+    /// `GET …/assets/{attachment_id}` under an issue, a comment or a release — one attachment's
+    /// metadata (`Attachment`: id, name, size, uuid, `browser_download_url`). Not its bytes;
+    /// [`Forge::download_attachment`] has those.
+    pub async fn get_attachment(
+        &self,
+        owner: &str,
+        repo: &str,
+        holder: AttachmentHolder,
+        attachment_id: i64,
+    ) -> Result<Value, ForgeError> {
+        let holder = match holder {
+            AttachmentHolder::Issue(index) => format!("issues/{index}"),
+            AttachmentHolder::Comment(id) => format!("issues/comments/{id}"),
+            AttachmentHolder::Release(id) => format!("releases/{id}"),
+        };
+        self.rest
+            .get(
+                &format!("repos/{owner}/{repo}/{holder}/assets/{attachment_id}"),
+                &[],
+            )
+            .await
+    }
+
+    /// `GET /attachments/{uuid}` — an attachment's bytes, read no further than `max_bytes`.
+    ///
+    /// A web route, not an API one: the API only describes attachments. Both forges accept the
+    /// API token on it, so private repositories' attachments come down too. The `uuid` comes
+    /// from [`Forge::get_attachment`] and is checked to be one before it goes into a path.
+    pub async fn download_attachment(
+        &self,
+        uuid: &str,
+        max_bytes: u64,
+    ) -> Result<Download, ForgeError> {
+        if uuid.is_empty() || !uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+            return Err(ForgeError::Config(format!(
+                "attachment uuid {uuid:?} is not a uuid"
+            )));
+        }
+        self.rest
+            .get_web_bytes(&format!("attachments/{uuid}"), max_bytes)
+            .await
+    }
+
     /// `DELETE /repos/{owner}/{repo}/releases/{id}/assets/{attachment_id}` — detach one file.
     pub async fn delete_release_asset(
         &self,
@@ -1250,6 +1293,17 @@ pub enum IssueAttachmentTarget {
     Issue(i64),
     /// Discussion comment ID.
     Comment(i64),
+}
+
+/// What an attachment hangs off, for reading it back.
+#[derive(Debug, Clone, Copy)]
+pub enum AttachmentHolder {
+    /// Issue or pull request number.
+    Issue(i64),
+    /// Discussion comment ID.
+    Comment(i64),
+    /// Release ID.
+    Release(i64),
 }
 
 /// Builds the rerun path, per flavor. The whole-run path is the same on both; a single job is

@@ -1277,6 +1277,10 @@ struct IssueDetail {
     /// sequence and answer `…/issues/{n}` for either. `get_pull_request` has its branches.
     #[serde(skip_serializing_if = "Option::is_none")]
     pull_request: Option<bool>,
+    /// Files attached to the description, for `download_attachment`. Absent when there are
+    /// none; each comment lists its own under `list_issue_comments`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<AttachmentSummary>,
 }
 
 /// Projects one raw issue — Forgejo's or Gitea's, which agree on this shape — onto
@@ -1311,6 +1315,7 @@ fn issue_detail(issue: &Value) -> IssueDetail {
             .get("pull_request")
             .is_some_and(|p| !p.is_null())
             .then_some(true),
+        attachments: attachments_at(issue),
     }
 }
 
@@ -1940,6 +1945,9 @@ struct RawComment {
     body: Option<String>,
     created_at: Option<String>,
     html_url: Option<String>,
+    /// Files attached to the comment; Forgejo and Gitea both call them `assets`.
+    #[serde(default)]
+    assets: Option<Vec<Value>>,
 }
 #[derive(Debug, serde::Deserialize)]
 struct RawUser {
@@ -1954,6 +1962,9 @@ struct CommentSummary {
     body: Option<String>,
     created_at: Option<String>,
     url: Option<String>,
+    /// Files attached to the comment, for `download_attachment` with this comment's `id`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<AttachmentSummary>,
 }
 
 fn summarize_comment(c: RawComment) -> CommentSummary {
@@ -1963,6 +1974,7 @@ fn summarize_comment(c: RawComment) -> CommentSummary {
         body: c.body,
         created_at: c.created_at,
         url: c.html_url,
+        attachments: c.assets.iter().flatten().map(slim_attachment).collect(),
     }
 }
 
@@ -4591,6 +4603,386 @@ pub async fn delete_release_asset(
         "release_id": params.release_id,
         "attachment_id": params.attachment_id,
     }))
+}
+
+// --- attachment downloads ---
+
+/// Largest image `download_attachment` returns inline. Base64 makes it a third larger, which
+/// keeps a 3 MiB file under the 5 MB a model accepts for one image.
+const IMAGE_INLINE_MAX: u64 = 3 * 1024 * 1024;
+
+/// Largest text file `download_attachment` returns inline — about 32,000 tokens. A longer log
+/// is better saved to disk and read in parts than dropped whole into the conversation.
+const TEXT_INLINE_MAX: u64 = 128 * 1024;
+
+/// One file attached to an issue, pull request or comment, as `get_issue` and
+/// `list_issue_comments` list it: enough to pick one out and hand its id to
+/// `download_attachment`.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct AttachmentSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// In bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<i64>,
+}
+
+/// Projects one raw attachment onto [`AttachmentSummary`].
+fn slim_attachment(value: &Value) -> AttachmentSummary {
+    AttachmentSummary {
+        id: value.get("id").and_then(Value::as_i64),
+        name: text_at(value, "/name"),
+        size: value.get("size").and_then(Value::as_i64),
+    }
+}
+
+/// The attachments under an issue's or comment's `assets`, which both forges send (as an empty
+/// list, or not at all, when there are none).
+fn attachments_at(value: &Value) -> Vec<AttachmentSummary> {
+    value
+        .get("assets")
+        .and_then(Value::as_array)
+        .map(|assets| assets.iter().map(slim_attachment).collect())
+        .unwrap_or_default()
+}
+
+/// Parameters for the `download_attachment` tool.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct DownloadAttachmentParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Attachment id: from `attachments` in `get_issue` or `list_issue_comments`, or from
+    /// `list_release_assets`.
+    pub attachment_id: i64,
+    /// Issue or pull-request number, for a file attached to its description. Give exactly one
+    /// of `index`, `comment_id` and `release_id`.
+    #[serde(default)]
+    pub index: Option<i64>,
+    /// Comment id from `list_issue_comments`, for a file attached to that comment.
+    #[serde(default)]
+    pub comment_id: Option<i64>,
+    /// Release id, for a release asset.
+    #[serde(default)]
+    pub release_id: Option<i64>,
+    /// Save the file under the server's `FORGEJO_DOWNLOAD_ROOT` even when it could be returned
+    /// inline. Refused when that is unset.
+    #[serde(default)]
+    pub save: bool,
+}
+
+/// Where downloads that are not returned inline may be saved, and how large they may be.
+///
+/// Saving is the only thing this server writes to the local disk, so — like uploading, its
+/// mirror image — it stays off until a directory is configured.
+#[derive(Debug, Clone)]
+pub struct DownloadPolicy {
+    /// Directory saved files go under (`FORGEJO_DOWNLOAD_ROOT`). `None` disables saving, so
+    /// only what can be shown inline is downloaded.
+    pub root: Option<std::path::PathBuf>,
+    /// Largest file that may be saved, in bytes (`FORGEJO_DOWNLOAD_MAX_MB`).
+    pub max_bytes: u64,
+}
+
+/// What a downloaded file is, by its first bytes. The `Content-Type` a forge serves is only
+/// a hint — Gitea sends `application/octet-stream` for most of what is not an image — so the
+/// bytes decide.
+#[derive(Debug, PartialEq, Eq)]
+enum FileKind {
+    /// An image format a model can be shown, with its MIME type.
+    Image(&'static str),
+    /// UTF-8 without NUL bytes: logs, patches, JSON, SVG, source.
+    Text,
+    /// Anything else.
+    Binary,
+}
+
+fn sniff(bytes: &[u8]) -> FileKind {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        FileKind::Image("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        FileKind::Image("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        FileKind::Image("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        FileKind::Image("image/webp")
+    } else if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
+        FileKind::Text
+    } else {
+        FileKind::Binary
+    }
+}
+
+/// A forge filename made safe to create on any of the platforms this server runs on: path
+/// separators and the characters Windows reserves become `_`, and trailing dots and spaces
+/// (which Windows strips) go. A name with nothing left falls back to `attachment-{id}`.
+fn local_file_name(name: &str, attachment_id: i64) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_end_matches(['.', ' ']);
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+        format!("attachment-{attachment_id}")
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+/// Writes a downloaded file to `{root}/{owner}/{repo}/{attachment_id}/{name}`.
+///
+/// The id keeps two same-named attachments apart and makes a repeat download overwrite the
+/// same file. The directory is resolved after it is created and must still sit under the
+/// root, so a symlink planted inside the tree cannot carry the write elsewhere; the file is
+/// written beside its destination and renamed into place, so a reader never sees half of it.
+fn save_download(
+    configured_root: &std::path::Path,
+    owner: &str,
+    repo: &str,
+    attachment_id: i64,
+    name: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, McpError> {
+    let root = configured_root.canonicalize().map_err(|e| {
+        McpError::internal_error(
+            format!(
+                "FORGEJO_DOWNLOAD_ROOT ({}) cannot be resolved: {e}",
+                configured_root.display()
+            ),
+            None,
+        )
+    })?;
+    for part in [owner, repo] {
+        if part.is_empty() || part == "." || part == ".." || part.contains(['/', '\\', '\0']) {
+            return Err(McpError::invalid_params(
+                format!("{part:?} is not a plain owner or repository name"),
+                None,
+            ));
+        }
+    }
+    let local_err = |what: &str, path: &std::path::Path, e: std::io::Error| {
+        McpError::internal_error(format!("cannot {what} {}: {e}", path.display()), None)
+    };
+    let dir = root.join(owner).join(repo).join(attachment_id.to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| local_err("create", &dir, e))?;
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| local_err("resolve", &dir, e))?;
+    if !dir.starts_with(&root) {
+        return Err(McpError::invalid_params(
+            format!(
+                "{} resolves outside FORGEJO_DOWNLOAD_ROOT ({})",
+                dir.display(),
+                root.display()
+            ),
+            None,
+        ));
+    }
+    let file = local_file_name(name, attachment_id);
+    let path = dir.join(&file);
+    let partial = dir.join(format!(".{file}.part"));
+    std::fs::write(&partial, bytes).map_err(|e| local_err("write", &partial, e))?;
+    std::fs::rename(&partial, &path).map_err(|e| local_err("write", &path, e))?;
+    Ok(path)
+}
+
+/// Which attachment list `params` points into, after checking the request makes sense before
+/// anything is fetched.
+fn download_target(
+    params: &DownloadAttachmentParams,
+    policy: &DownloadPolicy,
+) -> Result<super::client::AttachmentHolder, McpError> {
+    use super::client::AttachmentHolder;
+    let holder = match (params.index, params.comment_id, params.release_id) {
+        (Some(n), None, None) if n > 0 => AttachmentHolder::Issue(n),
+        (None, Some(n), None) if n > 0 => AttachmentHolder::Comment(n),
+        (None, None, Some(n)) if n > 0 => AttachmentHolder::Release(n),
+        _ => {
+            return Err(McpError::invalid_params(
+                "give exactly one positive index, comment_id or release_id",
+                None,
+            ));
+        }
+    };
+    if params.attachment_id <= 0 {
+        return Err(McpError::invalid_params(
+            "attachment_id must be positive",
+            None,
+        ));
+    }
+    if params.save && policy.root.is_none() {
+        return Err(McpError::invalid_params(
+            "saving is disabled: set FORGEJO_DOWNLOAD_ROOT on the MCP server to the directory \
+             downloads may be written to, then restart it",
+            None,
+        ));
+    }
+    Ok(holder)
+}
+
+/// The inline answer for a downloaded file, if it has one: the report, then the image or the
+/// text. `None` means it is to be saved instead — only possible when `can_save`; without a
+/// download root, a file that cannot be shown is refused with what to configure.
+fn inline_result(
+    kind: &FileKind,
+    bytes: &[u8],
+    report: &serde_json::Map<String, Value>,
+    can_save: bool,
+) -> Result<Option<CallToolResult>, McpError> {
+    use rmcp::model::ContentBlock;
+    let len = bytes.len() as u64;
+    let summary = || serde_json::to_string_pretty(report).unwrap_or_default();
+    let name = report
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match kind {
+        FileKind::Image(mime) if len <= IMAGE_INLINE_MAX => {
+            Ok(Some(CallToolResult::success(vec![
+                ContentBlock::text(summary()),
+                ContentBlock::image(BASE64.encode(bytes), *mime),
+            ])))
+        }
+        FileKind::Text if len <= TEXT_INLINE_MAX => Ok(Some(CallToolResult::success(vec![
+            ContentBlock::text(summary()),
+            ContentBlock::text(String::from_utf8_lossy(bytes).into_owned()),
+        ]))),
+        _ if can_save => Ok(None),
+        FileKind::Text => Err(McpError::invalid_params(
+            format!(
+                "{name:?} is {len} bytes of text, over the {TEXT_INLINE_MAX}-byte inline limit; \
+                 set FORGEJO_DOWNLOAD_ROOT to save it to disk and read it in parts"
+            ),
+            None,
+        )),
+        FileKind::Image(_) | FileKind::Binary => {
+            let content_type = report
+                .get("content_type")
+                .and_then(Value::as_str)
+                .unwrap_or("binary");
+            Err(McpError::invalid_params(
+                format!(
+                    "{name:?} is a {content_type} file, which cannot be shown inline; set \
+                     FORGEJO_DOWNLOAD_ROOT to save it to disk"
+                ),
+                None,
+            ))
+        }
+    }
+}
+
+/// Fetches an attachment on an issue, pull request, comment or release.
+///
+/// An image up to [`IMAGE_INLINE_MAX`] comes back as image content, so a model sees it rather
+/// than reading base64; UTF-8 text up to [`TEXT_INLINE_MAX`] comes back as text. Anything else
+/// — or anything when `save` is set — is written under [`DownloadPolicy::root`], and refused
+/// when no root is configured. The size the API reports is checked before any bytes are
+/// fetched, and the fetch itself stops at the cap whatever the API said.
+pub async fn download_attachment(
+    forge: &Forge,
+    policy: &DownloadPolicy,
+    params: DownloadAttachmentParams,
+) -> Result<CallToolResult, McpError> {
+    use crate::mcp_core::Download;
+
+    let holder = download_target(&params, policy)?;
+    let meta = forge
+        .get_attachment(&params.owner, &params.repo, holder, params.attachment_id)
+        .await
+        .map_err(to_mcp)?;
+    let name = text_at(&meta, "/name").unwrap_or_default();
+    let mut report = serde_json::Map::new();
+    report.insert("attachment_id".to_owned(), params.attachment_id.into());
+    report.insert("name".to_owned(), name.clone().into());
+    if let Some(url) = text_at(&meta, "/browser_download_url") {
+        report.insert("url".to_owned(), url.into());
+    }
+
+    // Forgejo lets a release carry a link in place of a file; there is nothing here to fetch,
+    // and its URL is somewhere this server's token must not go.
+    if text_at(&meta, "/type").as_deref() == Some("external") {
+        report.insert(
+            "note".to_owned(),
+            "an external link, not a file stored on this instance; nothing was downloaded".into(),
+        );
+        return json_result(&Value::Object(report));
+    }
+    let uuid = text_at(&meta, "/uuid").ok_or_else(|| {
+        McpError::internal_error("the attachment has no uuid to download it by", None)
+    })?;
+
+    let cap = match (&policy.root, params.save) {
+        (Some(_), true) => policy.max_bytes,
+        (Some(_), false) => policy.max_bytes.max(IMAGE_INLINE_MAX),
+        (None, _) => IMAGE_INLINE_MAX,
+    };
+    let too_large = |size: Option<u64>| {
+        let size = size.map_or_else(|| "it".to_owned(), |n| format!("{n} bytes"));
+        let fix = if policy.root.is_some() {
+            "raise FORGEJO_DOWNLOAD_MAX_MB to download it"
+        } else {
+            "set FORGEJO_DOWNLOAD_ROOT to save larger files to disk"
+        };
+        McpError::invalid_params(
+            format!("{name:?} is {size}, over the {cap}-byte download limit; {fix}"),
+            None,
+        )
+    };
+    let listed = meta.get("size").and_then(Value::as_u64).filter(|&n| n > 0);
+    if listed.is_some_and(|n| n > cap) {
+        return Err(too_large(listed));
+    }
+    let (bytes, served_type) = match forge
+        .download_attachment(&uuid, cap)
+        .await
+        .map_err(to_mcp)?
+    {
+        Download::Complete {
+            bytes,
+            content_type,
+        } => (bytes, content_type),
+        Download::TooLarge { length } => return Err(too_large(length.or(listed))),
+    };
+
+    let kind = sniff(&bytes);
+    let content_type = match kind {
+        FileKind::Image(mime) => mime.to_owned(),
+        FileKind::Text | FileKind::Binary => {
+            served_type.unwrap_or_else(|| "application/octet-stream".to_owned())
+        }
+    };
+    report.insert("bytes".to_owned(), bytes.len().into());
+    report.insert("content_type".to_owned(), content_type.into());
+
+    if !params.save
+        && let Some(result) = inline_result(&kind, &bytes, &report, policy.root.is_some())?
+    {
+        return Ok(result);
+    }
+    // `inline_result` only declines to answer when there is a root to save under, and `save`
+    // without one was refused before anything was fetched.
+    let Some(root) = policy.root.as_deref() else {
+        return Err(McpError::internal_error("no FORGEJO_DOWNLOAD_ROOT", None));
+    };
+    let path = save_download(
+        root,
+        &params.owner,
+        &params.repo,
+        params.attachment_id,
+        &name,
+        &bytes,
+    )?;
+    report.insert("saved_to".to_owned(), path.display().to_string().into());
+    json_result(&Value::Object(report))
 }
 
 // --- actions (CI) ---
@@ -7943,5 +8335,406 @@ mod review_tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+
+    /// One request as the stub saw it: the request line and its headers, lower-cased.
+    type Seen = (String, String);
+
+    /// A reply: status, content type and body.
+    type Reply = (u16, &'static str, Vec<u8>);
+
+    /// Serves `replies` in order on a loopback port, one connection each, recording each GET.
+    fn stub(replies: Vec<Reply>) -> (Forge, std::thread::JoinHandle<Vec<Seen>>) {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", socket.local_addr().unwrap());
+        let forge = Forge::new(&url::Url::parse(&base).unwrap(), "read-token").unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, content_type, body) in replies {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    headers.push_str(&line.to_ascii_lowercase());
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+                seen.push((request.trim_end().to_owned(), headers));
+            }
+            seen
+        });
+        (forge, server)
+    }
+
+    const UUID: &str = "3f2a6c1e-9b7d-4e2a-8c1f-0a9b8c7d6e5f";
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    fn meta(name: &str, size: usize) -> Reply {
+        let json = serde_json::json!({
+            "id": 9, "name": name, "size": size, "uuid": UUID,
+            "browser_download_url": format!("https://example.org/attachments/{UUID}"),
+        });
+        (200, "application/json", json.to_string().into_bytes())
+    }
+
+    fn params(extra: Value) -> DownloadAttachmentParams {
+        let mut base = serde_json::json!({ "owner": "o", "repo": "r", "attachment_id": 9 });
+        if let (Value::Object(base), Value::Object(extra)) = (&mut base, extra) {
+            base.extend(extra);
+        }
+        serde_json::from_value(base).unwrap()
+    }
+
+    fn no_root() -> DownloadPolicy {
+        DownloadPolicy {
+            root: None,
+            max_bytes: 100 * 1024 * 1024,
+        }
+    }
+
+    fn report(result: &CallToolResult) -> Value {
+        serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
+    }
+
+    /// A scratch download root, removed when dropped. Canonicalized, since on macOS the temp
+    /// dir sits behind the `/var` → `/private/var` symlink.
+    struct Root(std::path::PathBuf);
+
+    impl Root {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("forgejo-mcp-download-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+
+        fn policy(&self, max_bytes: u64) -> DownloadPolicy {
+            DownloadPolicy {
+                root: Some(self.0.clone()),
+                max_bytes,
+            }
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn files_are_sorted_by_their_first_bytes() {
+        assert_eq!(sniff(PNG), FileKind::Image("image/png"));
+        assert_eq!(
+            sniff(b"\xFF\xD8\xFF\xE0rest"),
+            FileKind::Image("image/jpeg")
+        );
+        assert_eq!(sniff(b"GIF89a..."), FileKind::Image("image/gif"));
+        assert_eq!(
+            sniff(b"RIFF\x10\0\0\0WEBPVP8 "),
+            FileKind::Image("image/webp")
+        );
+        assert_eq!(sniff("log line\nnaïve\n".as_bytes()), FileKind::Text);
+        assert_eq!(
+            sniff(b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
+            FileKind::Text
+        );
+        assert_eq!(sniff(b"text\0with a nul"), FileKind::Binary);
+        assert_eq!(sniff(b"PK\x03\x04\xff\xfe"), FileKind::Binary);
+    }
+
+    #[test]
+    fn saved_names_are_made_safe_for_any_platform() {
+        assert_eq!(local_file_name("screen shot.png", 7), "screen shot.png");
+        assert_eq!(local_file_name("a/b\\c:d?.log", 7), "a_b_c_d_.log");
+        assert_eq!(local_file_name("trailing. ", 7), "trailing");
+        assert_eq!(local_file_name("..", 7), "attachment-7");
+        assert_eq!(local_file_name("", 7), "attachment-7");
+    }
+
+    #[test]
+    fn issues_and_comments_list_their_attachments() {
+        let issue = serde_json::json!({
+            "number": 3,
+            "assets": [{ "id": 9, "name": "crash.png", "size": 1234, "uuid": UUID }],
+        });
+        let detail = serde_json::to_value(issue_detail(&issue)).unwrap();
+        assert_eq!(
+            detail["attachments"],
+            serde_json::json!([{ "id": 9, "name": "crash.png", "size": 1234 }])
+        );
+        // None at all: the key is left out rather than sent empty.
+        let bare = serde_json::to_value(issue_detail(
+            &serde_json::json!({ "number": 4, "assets": [] }),
+        ))
+        .unwrap();
+        assert!(bare.get("attachments").is_none());
+
+        let comment: RawComment = serde_json::from_value(serde_json::json!({
+            "id": 5, "body": "log attached",
+            "assets": [{ "id": 10, "name": "build.log", "size": 99 }],
+        }))
+        .unwrap();
+        let summary = serde_json::to_value(summarize_comment(comment)).unwrap();
+        assert_eq!(summary["attachments"][0]["name"], "build.log");
+    }
+
+    #[tokio::test]
+    async fn an_image_comes_back_as_an_image_fetched_from_the_instance() {
+        let (forge, server) = stub(vec![
+            meta("crash.png", PNG.len()),
+            (200, "image/png", PNG.to_vec()),
+        ]);
+        let result = download_attachment(
+            &forge,
+            &no_root(),
+            params(serde_json::json!({ "index": 3 })),
+        )
+        .await
+        .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen[0].0,
+            "GET /api/v1/repos/o/r/issues/3/assets/9 HTTP/1.1"
+        );
+        // The bytes come from this instance's own route, not the URL the forge reported.
+        assert_eq!(seen[1].0, format!("GET /attachments/{UUID} HTTP/1.1"));
+        assert!(seen[1].1.contains("authorization: token read-token"));
+
+        assert_eq!(report(&result)["content_type"], "image/png");
+        assert_eq!(report(&result)["bytes"], PNG.len());
+        let image = result.content[1].as_image().unwrap();
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(BASE64.decode(&image.data).unwrap(), PNG);
+    }
+
+    #[tokio::test]
+    async fn text_on_a_comment_comes_back_as_text() {
+        let log = b"step 1 ok\nstep 2 failed\n".to_vec();
+        let (forge, server) = stub(vec![
+            meta("build.log", log.len()),
+            (200, "application/octet-stream", log.clone()),
+        ]);
+        let result = download_attachment(
+            &forge,
+            &no_root(),
+            params(serde_json::json!({ "comment_id": 5 })),
+        )
+        .await
+        .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen[0].0,
+            "GET /api/v1/repos/o/r/issues/comments/5/assets/9 HTTP/1.1"
+        );
+        assert_eq!(
+            result.content[1].as_text().unwrap().text,
+            "step 1 ok\nstep 2 failed\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_binary_without_a_root_is_refused_with_what_to_set() {
+        let zip = b"PK\x03\x04\0\0binary".to_vec();
+        let (forge, server) = stub(vec![
+            meta("logs.zip", zip.len()),
+            (200, "application/zip", zip),
+        ]);
+        let err = download_attachment(
+            &forge,
+            &no_root(),
+            params(serde_json::json!({ "index": 3 })),
+        )
+        .await
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            err.message.contains("FORGEJO_DOWNLOAD_ROOT"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("application/zip"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_binary_release_asset_is_saved_under_the_root() {
+        let root = Root::new("save");
+        let zip = b"PK\x03\x04\0\0binary".to_vec();
+        let (forge, server) = stub(vec![
+            meta("logs:v1.zip", zip.len()),
+            (200, "application/zip", zip.clone()),
+        ]);
+        let result = download_attachment(
+            &forge,
+            &root.policy(1024),
+            params(serde_json::json!({ "release_id": 4 })),
+        )
+        .await
+        .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen[0].0,
+            "GET /api/v1/repos/o/r/releases/4/assets/9 HTTP/1.1"
+        );
+        let saved = root.0.join("o/r/9/logs_v1.zip");
+        assert_eq!(report(&result)["saved_to"], saved.display().to_string());
+        assert_eq!(std::fs::read(&saved).unwrap(), zip);
+        // Only the finished file is left behind.
+        assert_eq!(std::fs::read_dir(root.0.join("o/r/9")).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn save_writes_even_what_could_be_shown_inline() {
+        let root = Root::new("force");
+        let (forge, server) = stub(vec![
+            meta("crash.png", PNG.len()),
+            (200, "image/png", PNG.to_vec()),
+        ]);
+        let result = download_attachment(
+            &forge,
+            &root.policy(1024),
+            params(serde_json::json!({ "index": 3, "save": true })),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(std::fs::read(root.0.join("o/r/9/crash.png")).unwrap(), PNG);
+    }
+
+    #[tokio::test]
+    async fn a_file_listed_over_the_cap_is_never_fetched() {
+        let (forge, server) = stub(vec![meta("huge.mp4", 50 * 1024 * 1024)]);
+        let err = download_attachment(
+            &forge,
+            &no_root(),
+            params(serde_json::json!({ "index": 3 })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(err.message.contains("52428800 bytes"), "{}", err.message);
+        assert!(
+            err.message.contains("FORGEJO_DOWNLOAD_ROOT"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_cap_is_refused_whatever_the_api_said() {
+        let root = Root::new("cap");
+        // The API reports no size; the served body is what is over the cap.
+        let (forge, server) = stub(vec![
+            meta("big.bin", 0),
+            (200, "application/octet-stream", vec![1; 4096]),
+        ]);
+        let err = download_attachment(
+            &forge,
+            &root.policy(1024),
+            params(serde_json::json!({ "index": 3, "save": true })),
+        )
+        .await
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            err.message.contains("FORGEJO_DOWNLOAD_MAX_MB"),
+            "{}",
+            err.message
+        );
+        assert!(!root.0.join("o").exists());
+    }
+
+    #[tokio::test]
+    async fn an_external_release_link_is_reported_not_fetched() {
+        let json = serde_json::json!({
+            "id": 9, "name": "mirror", "type": "external",
+            "browser_download_url": "https://elsewhere.example/file.tar.gz",
+        });
+        let (forge, server) = stub(vec![(
+            200,
+            "application/json",
+            json.to_string().into_bytes(),
+        )]);
+        let result = download_attachment(
+            &forge,
+            &no_root(),
+            params(serde_json::json!({ "release_id": 4 })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(
+            report(&result)["note"]
+                .as_str()
+                .unwrap()
+                .contains("external link")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_uuid_that_is_not_one_never_reaches_a_path() {
+        let json = serde_json::json!({ "id": 9, "name": "x", "size": 1, "uuid": "../../admin" });
+        let (forge, server) = stub(vec![(
+            200,
+            "application/json",
+            json.to_string().into_bytes(),
+        )]);
+        let err = download_attachment(
+            &forge,
+            &no_root(),
+            params(serde_json::json!({ "index": 3 })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(err.message.contains("not a uuid"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn bad_requests_are_refused_before_anything_is_fetched() {
+        let nowhere = Forge::new(&url::Url::parse("http://127.0.0.1:9/").unwrap(), "t").unwrap();
+        for (extra, expected) in [
+            (serde_json::json!({}), "exactly one"),
+            (
+                serde_json::json!({ "index": 3, "comment_id": 5 }),
+                "exactly one",
+            ),
+            (serde_json::json!({ "index": 0 }), "exactly one"),
+            (
+                serde_json::json!({ "index": 3, "attachment_id": 0 }),
+                "attachment_id",
+            ),
+            (
+                serde_json::json!({ "index": 3, "save": true }),
+                "saving is disabled",
+            ),
+        ] {
+            let err = download_attachment(&nowhere, &no_root(), params(extra.clone()))
+                .await
+                .unwrap_err();
+            assert!(err.message.contains(expected), "{extra}: {}", err.message);
+        }
     }
 }

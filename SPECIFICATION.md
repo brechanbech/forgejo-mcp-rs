@@ -1169,6 +1169,54 @@ Design notes:
   …/reviews/{id}/comments` exists on Forgejo only) and resolving a conversation (no API on
   either forge). Inline comments go in with `create_pull_request_review` instead.
 
+### Unreleased — downloading attachments
+
+Attachments could be uploaded (v0.27.2) but not read back: `get_issue` and
+`list_issue_comments` did not even say a file was there. Both now list `attachments` (`id`,
+name, size) from the `assets` the forges send, and **`download_attachment`** fetches one, from
+an issue or pull request, a comment or a release. 67 tools.
+
+| Step | Request |
+|---|---|
+| metadata | `GET …/issues/{n}/assets/{id}`, `…/issues/comments/{id}/assets/{id}` or `…/releases/{id}/assets/{id}` |
+| bytes | `GET /attachments/{uuid}`, a web route, with the API token |
+
+Design notes:
+
+- **The bytes come from the instance's own route.** The API describes an attachment but does
+  not serve it. Its `browser_download_url` does, but for a release asset that is
+  `/{owner}/{repo}/releases/download/{tag}/{name}`, and on Forgejo an external release link can
+  point anywhere, so following it could send the token off the instance. Instead the
+  attachment's `uuid` is checked to be one and joined onto the configured instance, and
+  reqwest drops the `Authorization` header on any redirect to another host. Forgejo's external
+  links (`type: external`) are reported and not fetched.
+- **What comes back follows the bytes, not the label.** The forges' `Content-Type` is only a
+  hint: gitea.com served a `.sha256` file as `application/octet-stream`. Magic bytes pick out
+  PNG, JPEG, GIF and WebP; UTF-8 without NUL is text. Images up to 3 MiB return as MCP image
+  content (base64 grows them by a third, staying under the 5 MB a model takes per image), so
+  the model sees a screenshot instead of reading base64 as goern's server returns it. Text up
+  to 128 KiB, about 32,000 tokens, returns as text.
+- **Everything else is saved, and saving is opt-in.** `FORGEJO_DOWNLOAD_ROOT` is the mirror of
+  `FORGEJO_UPLOAD_ROOT`: unset, the tool still shows images and text and refuses the rest,
+  naming the variable. Files go to `{root}/{owner}/{repo}/{attachment_id}/{name}`; the id
+  keeps same-named attachments apart. The directory is resolved after it is created and must
+  sit under the root, the name is cleaned of path separators and of the characters Windows
+  refuses, and the file is written beside its destination and renamed into place.
+- **Size is checked twice.** The size the API reports is checked against the limit before
+  anything is fetched; the body is then read no further than the limit, from
+  `Content-Length` when sent and by counting otherwise. Without a root the limit is 3 MiB;
+  with one, `FORGEJO_DOWNLOAD_MAX_MB` (default 100).
+- **Annotated as not read-only.** It never changes the forge and needs no write mode, but
+  saving writes the local disk, so `read_only_hint` is false (idempotent, not destructive).
+- **Live-tested on Codeberg (Forgejo 17) and gitea.com, 5 December 2026.** In the private
+  `mcp-scratch` repos, a PNG and a zip on an issue and a log on a comment: both forges accept
+  the API token on `/attachments/{uuid}` for a private repository, the PNG came back as an
+  image, the log as text, and the zip was saved byte-identical. Release assets were fetched
+  from `brechanbech/xojo-mcp` v3.7.3 and `gitea/tea` v0.16.0: each `.sha256` came back as
+  text, and the 0.6 MB and 5.9 MB archives were saved and matched those checksums. Naming the
+  wrong holder (an issue's attachment under a comment) is a 404 on both, so the forges check
+  that the attachment belongs where the call says.
+
 ## Error handling
 
 `ApiError`s map to MCP errors in `mcp_core::to_mcp`, keyed off `ApiError::is_caller_error`:
@@ -1410,7 +1458,7 @@ what the instance-naming rule was reaching for.
 
 ### Toolsets
 
-A server lists every tool today: 66 of them, about 87 KB of listing (roughly 22,000 tokens),
+A server lists every tool today: 67 of them, about 90 KB of listing (roughly 22,500 tokens),
 and twice that across the two servers. Directory reviews (Glama) call that too many, and some
 clients cap how many tools they will load across all their servers. Under forges, a server
 starts lean and takes on groups of tools as the work calls for them, and remembers what it was

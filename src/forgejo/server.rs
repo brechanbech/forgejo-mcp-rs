@@ -31,6 +31,9 @@ const MAX_WRITE_MINUTES: u64 = 60;
 /// Default ceiling on one release-asset upload (MiB) when `FORGEJO_UPLOAD_MAX_MB` is unset.
 /// The file is read into memory to be sent, so this bounds that too.
 const DEFAULT_UPLOAD_MAX_MB: u64 = 100;
+/// Default ceiling on one attachment saved to disk (MiB) when `FORGEJO_DOWNLOAD_MAX_MB` is unset.
+/// The file is held in memory before it is written, so this bounds that too.
+const DEFAULT_DOWNLOAD_MAX_MB: u64 = 100;
 
 /// The Forgejo / Codeberg MCP server.
 ///
@@ -57,6 +60,10 @@ pub struct ForgejoMcp {
     /// Uploading is the only local-disk read this server performs, so it stays off until a root
     /// is configured.
     upload: Arc<tools::UploadPolicy>,
+    /// Where downloaded attachments may be saved, from `FORGEJO_DOWNLOAD_ROOT` and
+    /// `FORGEJO_DOWNLOAD_MAX_MB`. The only local-disk write this server performs, so it stays off
+    /// until a root is configured; inline downloads need no root.
+    download: Arc<tools::DownloadPolicy>,
 }
 
 impl std::fmt::Debug for ForgejoMcp {
@@ -149,6 +156,17 @@ impl ForgejoMcp {
             .filter(|mb| *mb > 0)
             .unwrap_or(DEFAULT_UPLOAD_MAX_MB);
 
+        // Saving downloads writes the local disk, so it is opt-in exactly as uploading is.
+        let download_root = std::env::var("FORGEJO_DOWNLOAD_ROOT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let download_max_mb = std::env::var("FORGEJO_DOWNLOAD_MAX_MB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|mb| *mb > 0)
+            .unwrap_or(DEFAULT_DOWNLOAD_MAX_MB);
+
         Ok(Self {
             tool_router: Self::tool_router(),
             forgejo: Arc::new(forgejo),
@@ -158,6 +176,10 @@ impl ForgejoMcp {
             upload: Arc::new(tools::UploadPolicy {
                 root: upload_root,
                 max_bytes: upload_max_mb.saturating_mul(1024 * 1024),
+            }),
+            download: Arc::new(tools::DownloadPolicy {
+                root: download_root,
+                max_bytes: download_max_mb.saturating_mul(1024 * 1024),
             }),
         })
     }
@@ -698,6 +720,24 @@ impl ForgejoMcp {
         Parameters(params): Parameters<tools::ReleaseRef>,
     ) -> Result<CallToolResult, McpError> {
         tools::list_release_assets(&self.forgejo, params).await
+    }
+
+    /// Downloads one attachment: shown inline when it can be, saved to disk otherwise.
+    #[tool(
+        title = "Download an attachment",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        ),
+        description = "Download a file attached to an issue or PR (index), a comment (comment_id) or a release (release_id), by attachment_id — the ids are under `attachments` in get_issue and list_issue_comments, and in list_release_assets. Images (PNG, JPEG, GIF, WebP) up to 3 MiB come back as images you can see; UTF-8 text up to 128 KiB comes back as text. Anything else, anything larger, or anything with save=true is written to {FORGEJO_DOWNLOAD_ROOT}/{owner}/{repo}/{attachment_id}/{name} and the path returned — refused when that root is unset. Does not change the forge and needs no write mode; it writes the local disk only when saving."
+    )]
+    async fn download_attachment(
+        &self,
+        Parameters(params): Parameters<tools::DownloadAttachmentParams>,
+    ) -> Result<CallToolResult, McpError> {
+        tools::download_attachment(&self.forgejo, &self.download, params).await
     }
 
     // --- repo management (require write mode) ---
@@ -1418,6 +1458,11 @@ impl ServerHandler for ForgejoMcp {
              it: it works only inside the server's FORGEJO_UPLOAD_ROOT and refuses everything \
              when that is unset, so a refusal means the server needs configuring, not that the \
              path should be worked around. \
+             download_attachment fetches a file attached to an issue, PR, comment or release \
+             (ids under `attachments` in get_issue and list_issue_comments, or from \
+             list_release_assets) with the read token and no write mode: images come back as \
+             images, short text as text, and anything else is saved under the server's \
+             FORGEJO_DOWNLOAD_ROOT — refused when that is unset. \
              Actions (CI), on both forges: list_workflow_runs, get_workflow_run, \
              list_workflow_jobs and get_job_log are read-only. Forgejo and Gitea share almost no field names in a \
              workflow run, so list_workflow_runs translates both onto one shape of its own \
@@ -1487,6 +1532,10 @@ mod tests {
             migrate_token: None,
             // Uploads off by default, matching an unset FORGEJO_UPLOAD_ROOT.
             upload: Arc::new(crate::forgejo::tools::UploadPolicy {
+                root: None,
+                max_bytes: 100 * 1024 * 1024,
+            }),
+            download: Arc::new(crate::forgejo::tools::DownloadPolicy {
                 root: None,
                 max_bytes: 100 * 1024 * 1024,
             }),

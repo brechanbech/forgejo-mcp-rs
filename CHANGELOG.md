@@ -8,6 +8,27 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
+## [Unreleased]
+
+### Added
+- `download_attachment` fetches a file attached to an issue or pull request (`index`), a
+  comment (`comment_id`) or a release (`release_id`), by `attachment_id`. Images (PNG, JPEG,
+  GIF, WebP) up to 3 MiB come back as image content the model can see; UTF-8 text up to
+  128 KiB comes back as text. Anything else, anything larger, or anything asked for with
+  `save: true` is written to `{FORGEJO_DOWNLOAD_ROOT}/{owner}/{repo}/{attachment_id}/{name}`.
+  A read: no write mode, and private repositories work with the read token. 67 tools.
+- `FORGEJO_DOWNLOAD_ROOT` turns saving on; unset, only inline downloads are made.
+  `FORGEJO_DOWNLOAD_MAX_MB` (default 100) caps a saved file.
+
+### Changed
+- `get_issue` lists the description's `attachments` (`id`, name, size), and
+  `list_issue_comments` each comment's, so their ids can be found for `download_attachment`.
+
+### Security
+- Downloads are fetched from the configured instance's own `/attachments/{uuid}` route, never
+  from the `browser_download_url` a forge reports, so the token cannot be sent to another
+  host. Forgejo's external release links are reported and not followed.
+
 ## [0.27.3] — 2026-12-04
 
 ### Added

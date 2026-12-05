@@ -61,6 +61,8 @@ The server is configured by environment variables:
 | `FORGEJO_MIGRATE_TOKEN` | no | — | Credential `migrate_repo` sends to the **source** instance it reads from. Also never passed as a tool argument. Kept separate from `FORGEJO_MIRROR_TOKEN` on purpose — that one authenticates to a push *target*, so sharing a variable would send a credential to a host it was never issued for. Omit if you only migrate public repos. |
 | `FORGEJO_UPLOAD_ROOT` | no | — | Directory for local issue, comment and release attachments. **Uploading is disabled while this is unset** — see [Release assets](#release-assets). |
 | `FORGEJO_UPLOAD_MAX_MB` | no | `100` | Ceiling on one uploaded asset (MiB). The file is read into memory to be sent. |
+| `FORGEJO_DOWNLOAD_ROOT` | no | — | Directory `download_attachment` saves files under. Images and short text come back inline without it; **saving anything else is disabled while this is unset** — see [Downloading attachments](#downloading-attachments). |
+| `FORGEJO_DOWNLOAD_MAX_MB` | no | `100` | Ceiling on one saved download (MiB). The file is held in memory before it is written. |
 | `FORGEJO_URL` | no | `https://codeberg.org` | Instance base URL. |
 | `FORGEJO_FLAVOR` | no | `auto` | `forgejo`, `gitea`, or `auto` to detect from the instance version. Only the Actions (CI) tools consult it — see [Forgejo and Gitea](#forgejo-and-gitea). |
 
@@ -273,12 +275,13 @@ Grouped by subject. The second column marks the tools that need write mode.
 
 | Tool |  | Notes |
 |---|---|---|
-| `list_issues` / `get_issue` | read | Issues in `owner/repo` (open by default), without the pull requests the forges also list as issues. Filter by `labels`, `milestones`, `author`, `assignee`, `mentioned`, `search`, and `since`/`before`; an unknown label or milestone name is refused, since the forge would list everything. `sort` (`oldest`, `recentupdate`, `mostcomment`, `nearduedate`, …) works on Forgejo; Gitea's issue listing has none, so it is refused there. Slimmed: state, author, labels, assignees, milestone, comment count and dates; `get_issue` adds the body |
-| `list_issue_comments` | read | The whole comment thread on an issue/PR, oldest first, slimmed; `since`/`before` filters, and `page`/`limit` paged here |
+| `list_issues` / `get_issue` | read | Issues in `owner/repo` (open by default), without the pull requests the forges also list as issues. Filter by `labels`, `milestones`, `author`, `assignee`, `mentioned`, `search`, and `since`/`before`; an unknown label or milestone name is refused, since the forge would list everything. `sort` (`oldest`, `recentupdate`, `mostcomment`, `nearduedate`, …) works on Forgejo; Gitea's issue listing has none, so it is refused there. Slimmed: state, author, labels, assignees, milestone, comment count and dates; `get_issue` adds the body, and the description's `attachments` (`id`, name, size) |
+| `list_issue_comments` | read | The whole comment thread on an issue/PR, oldest first, slimmed, with each comment's `attachments`; `since`/`before` filters, and `page`/`limit` paged here |
 | `create_issue` | **write** | Create an issue (owner/repo/title, optional body) |
 | `edit_issue` | **write** | Edit an issue in place (owner/repo/index): `state` open/closed, `title`, `body`, `assignees`, `milestone`, `due_date`, `labels` (names). Only what is passed changes; works on a pull request's number too, so `state: closed` closes a PR unmerged |
 | `comment_on_issue` | **write** | Comment on an issue/PR (owner/repo/index/body) |
 | `upload_issue_attachment` | **write** | Attach a local file to an existing issue/PR (`index`) or discussion comment (`comment_id`). Returns `uploaded`, `bytes`, `source`, and `asset` (including `asset.browser_download_url`). |
+| `download_attachment` | read | Fetch a file attached to an issue/PR (`index`), comment (`comment_id`) or release (`release_id`) by `attachment_id`. Images come back as images, short text as text; anything else is saved under `FORGEJO_DOWNLOAD_ROOT`. See [Downloading attachments](#downloading-attachments) |
 
 For example, stage `screenshot.png` inside `FORGEJO_UPLOAD_ROOT` and call
 `upload_issue_attachment` with `owner`, `repo`, `index` and the absolute `file_path`.
@@ -406,6 +409,44 @@ Point the root at the tree you actually release from, not at `$HOME`:
 "env": {
   "FORGEJO_UPLOAD_ROOT": "/Users/you/Developer",
   "FORGEJO_UPLOAD_MAX_MB": "100"
+}
+```
+
+### Downloading attachments
+
+`download_attachment` fetches a file attached to an issue or pull request (`index`), a
+discussion comment (`comment_id`) or a release (`release_id`). The `attachment_id` comes from
+`attachments` in `get_issue` and `list_issue_comments`, or from `list_release_assets`. It is a
+read: it needs no write mode and works on private repositories with the read token.
+
+What comes back depends on the file, judged by its first bytes rather than the type the forge
+reports:
+
+- **Images** — PNG, JPEG, GIF and WebP up to 3 MiB — come back as image content, so the model
+  sees a screenshot rather than reading base64.
+- **Text** — UTF-8 without NUL bytes, up to 128 KiB: logs, patches, JSON, SVG — comes back as text.
+- **Anything else**, anything larger, and anything asked for with `save: true` is written to
+  `{FORGEJO_DOWNLOAD_ROOT}/{owner}/{repo}/{attachment_id}/{name}`, and the path is returned. The
+  id keeps two same-named files apart; a repeat download overwrites the same file.
+
+Saving is the only thing the server writes to the local disk, so it follows the upload rules:
+
+- **Off unless configured.** With `FORGEJO_DOWNLOAD_ROOT` unset, inline downloads still work and
+  everything else is refused, naming the variable to set.
+- **Confined to that root.** The destination directory is resolved after it is created and must
+  still sit under the root, so a symlink inside the tree cannot carry the write elsewhere. Names
+  are cleaned of path separators and of the characters Windows refuses.
+- **Bounded.** At most `FORGEJO_DOWNLOAD_MAX_MB` (default 100). The size the API reports is
+  checked before anything is fetched, and the download stops at the limit whatever it said.
+
+The token never leaves the instance. The bytes are fetched from the instance's own
+`/attachments/{uuid}` route, never from the `browser_download_url` the forge reports, which for
+a release asset can be any link. Forgejo's external release links are reported, not followed.
+
+```jsonc
+"env": {
+  "FORGEJO_DOWNLOAD_ROOT": "/Users/you/Downloads",
+  "FORGEJO_DOWNLOAD_MAX_MB": "100"
 }
 ```
 
