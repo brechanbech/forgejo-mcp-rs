@@ -8,7 +8,7 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
-## [Unreleased]
+## [0.27.4] — 2026-12-05
 
 ### Added
 - `download_attachment` fetches a file attached to an issue or pull request (`index`), a

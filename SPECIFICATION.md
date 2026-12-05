@@ -1169,7 +1169,7 @@ Design notes:
   …/reviews/{id}/comments` exists on Forgejo only) and resolving a conversation (no API on
   either forge). Inline comments go in with `create_pull_request_review` instead.
 
-### Unreleased — downloading attachments
+### v0.27.4 — downloading attachments
 
 Attachments could be uploaded (v0.27.2) but not read back: `get_issue` and
 `list_issue_comments` did not even say a file was there. Both now list `attachments` (`id`,
