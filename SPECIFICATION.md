@@ -1217,7 +1217,7 @@ Design notes:
   wrong holder (an issue's attachment under a comment) is a 404 on both, so the forges check
   that the attachment belongs where the call says.
 
-### Unreleased — labels and milestones
+### v0.27.5 — labels and milestones
 
 Issues could carry labels and a milestone (`edit_issue`, v0.23.0) and be filtered by them
 (`list_issues`), but nothing listed which labels and milestones a repository had, and

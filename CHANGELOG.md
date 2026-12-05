@@ -8,7 +8,7 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
-## [Unreleased]
+## [0.27.5] — 2026-12-05
 
 ### Added
 - Labels: `list_labels` (the repository's, plus its organization's marked `scope: org`),
