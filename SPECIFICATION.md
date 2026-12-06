@@ -1660,6 +1660,30 @@ platform, since the listing is what the client sees and one server drives all it
 forges through the same tools; the saved switches move from `toolsets-<host>` to
 `toolsets-forgejo` and `toolsets-gitea`, and `FORGEJO_TOOLSETS` becomes `FORGE_TOOLSETS`.
 
+### Tool names
+
+Three tools are named as nouns, where every other follows `verb_noun`. Glama's review
+(December 2026) scored naming consistency 4 of 5 for them, while calling them "conventional".
+They are renamed here, in the release that already changes every tool's arguments, rather than
+on their own:
+
+| Today | With forges |
+|---|---|
+| `whoami` | `get_current_user` |
+| `version` | `get_version` |
+| `write_status` | `get_write_status`, unless `list_forges` replaces it (see [Not decided yet](#not-decided-yet)) |
+
+Renaming them alone was set aside on 6 December 2026: a name is part of what a user configures.
+Claude Code's allow rules are keyed by it (`mcp__forgejo__whoami`), so a rename silently brings
+back approval prompts, and notes, prompts and scripts that name the tool stop working. That
+cost is paid once whatever is renamed, so it belongs with the forges break. Aliases under both
+names were set aside too: they add tools right after toolsets cut the listing, and two names
+for one tool make choosing harder, which the same review counted against the server.
+
+The renames touch the toolset lists (`account` and the always-listed tools), the server
+instructions, the descriptions that point to these tools by name, the README and this file. The
+CHANGELOG names each old and new name.
+
 ### Tokens
 
 Every token belongs to the forge that issued it. Two of them are only ever handed to another
@@ -1798,6 +1822,8 @@ forges ship; a 0.x minor bump allows it, as long as the CHANGELOG says so first.
     each file's count in `get_release`. *(done; verified live on Codeberg)*
 23. **Forges** — named forges in a forges file, one server per platform driving all of that
     platform's forges, a `forge_shop` argument on every tool, write mode per forge,
-    `platform` in place of flavor, and credentials bound to the forge that issued them. See [Proposed: forges](#proposed-forges). *(proposed,
+    `platform` in place of flavor, credentials bound to the forge that issued them, and
+    `whoami`, `version` and `write_status` renamed to `verb_noun`. See
+    [Proposed: forges](#proposed-forges). *(proposed,
     on the roadmap only; waiting for self-hosted instances to test against)*
 24. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.
