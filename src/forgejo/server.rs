@@ -920,7 +920,7 @@ impl ForgejoMcp {
     #[tool(
         title = "List releases",
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "List a repository's releases (owner/repo), newest first, each with its asset_count and asset_names; optional page/limit. For an asset's id, size or download URL use list_release_assets with the release `id`."
+        description = "List a repository's releases (owner/repo), newest first, each with its asset_count, asset_names, `downloads` (the attached files' download counts added up) and, on Forgejo, `archive_downloads` for the generated source zip and tar.gz (Gitea does not count those); optional page/limit. get_release has each file's download count; for an asset's id, size or download URL use list_release_assets with the release `id`."
     )]
     async fn list_releases(
         &self,
@@ -933,7 +933,7 @@ impl ForgejoMcp {
     #[tool(
         title = "Get a release",
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "Get one release by its git tag (owner/repo/tag). Returns the release's identity, notes (`body`), `target_commitish`, and its asset_count and asset_names; list_release_assets has each asset's id, size and URL. Use this before create_release to make a release script idempotent: the tag is known up front, the release id only after creation."
+        description = "Get one release by its git tag (owner/repo/tag). Returns the release's identity, notes (`body`), `target_commitish`, its asset_count and asset_names, `downloads` (all files added up), `asset_downloads` (each file's count) and, on Forgejo, `archive_downloads` for the source archives; list_release_assets has each asset's id, size and URL. Use this before create_release to make a release script idempotent: the tag is known up front, the release id only after creation."
     )]
     async fn get_release(
         &self,
@@ -946,7 +946,7 @@ impl ForgejoMcp {
     #[tool(
         title = "List release assets",
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "List the assets (attached files) of one release, by release_id. Returns each asset's id, name, size and download URL; the id is what delete_release_asset takes."
+        description = "List the assets (attached files) of one release, by release_id. Returns each asset's id, name, size, download_count and download URL; the id is what delete_release_asset takes."
     )]
     async fn list_release_assets(
         &self,

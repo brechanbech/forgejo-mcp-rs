@@ -8,6 +8,16 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
+## [Unreleased]
+
+### Added
+- Download counts on releases. `list_releases` and `get_release` report `downloads`, the
+  attached files' counts added up, and on Forgejo `archive_downloads` (`zip`, `tar_gz`) for
+  the generated source archives, which Gitea does not count. `get_release` also lists each
+  file's count in `asset_downloads`. `list_release_assets` already returned `download_count`;
+  its description now says so. Before this a model given only the asset names concluded the
+  server could not count downloads.
+
 ## [0.28.0] — 2026-12-06
 
 ### Changed

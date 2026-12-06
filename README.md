@@ -368,9 +368,9 @@ filters by label name and milestone title.
 
 | Tool |  | Notes |
 |---|---|---|
-| `list_releases` | read | A repo's releases, newest first (auto-paginated), slimmed to identity plus `asset_count` and `asset_names` |
-| `get_release` | read | One release by git **tag** — the lookup that makes a release script idempotent. The same slim shape, plus the notes and `target_commitish` |
-| `list_release_assets` | read | A release's attached files (`id`, name, size, download URL) by `release_id` |
+| `list_releases` | read | A repo's releases, newest first (auto-paginated), slimmed to identity plus `asset_count`, `asset_names`, `downloads` (the files' download counts added up) and, on Forgejo, `archive_downloads` for the generated source zip and tar.gz |
+| `get_release` | read | One release by git **tag** — the lookup that makes a release script idempotent. The same slim shape, plus the notes, `target_commitish` and `asset_downloads` (each file's download count) |
+| `list_release_assets` | read | A release's attached files (`id`, name, size, `download_count`, download URL) by `release_id` |
 | `create_release` | **write** | Create a release on a tag (`tag_name`; `target_commitish` creates the tag when it does not exist) |
 | `edit_release` | **write** | Edit a release in place by `release_id` — `body` (the notes), `name`, `tag_name`, `draft`, `prerelease`. Only the fields passed are sent, so omitting one leaves it alone |
 | `upload_release_asset` | **write** | Attach a **local file** to a release. Confined to `FORGEJO_UPLOAD_ROOT`; disabled entirely when that is unset |

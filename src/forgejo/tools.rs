@@ -4709,7 +4709,9 @@ struct AssetSummary {
 /// 21 (a binary, `.xz`, `.asc` and `.sha256` per platform), and listing 15 releases with each
 /// asset's id, size, download count and URL came to 66 KB. Their names alone are 11 KB, and are
 /// enough to say what a release ships; `list_release_assets` has the rest, including the id
-/// `delete_release_asset` takes.
+/// `delete_release_asset` takes. Downloads come as one total per release (and Forgejo's
+/// source-archive counts): a model told only the names concluded on 6 December 2026 that this
+/// server could not count downloads, and read them with curl instead.
 #[derive(Debug, Serialize)]
 struct ReleaseSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4732,6 +4734,30 @@ struct ReleaseSummary {
     asset_count: usize,
     /// Their file names, in the forge's order. Empty for a release that has none.
     asset_names: Vec<String>,
+    /// Downloads of the attached files, added up; `get_release` and `list_release_assets` have
+    /// each file's count. Absent only if the forge reports no count for any asset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    downloads: Option<i64>,
+    /// Downloads of the source archives the forge generates from the tag (`zip`, `tar_gz`),
+    /// counted apart from the attached files. Forgejo reports them; Gitea does not count them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_downloads: Option<ArchiveDownloads>,
+}
+
+/// Downloads of a release's generated source archives, as Forgejo counts them.
+#[derive(Debug, Serialize)]
+struct ArchiveDownloads {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zip: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tar_gz: Option<i64>,
+}
+
+/// One attached file's downloads, for `get_release`.
+#[derive(Debug, Serialize)]
+struct AssetDownloads {
+    name: String,
+    download_count: i64,
 }
 
 /// One release as `get_release`, `create_release` and `edit_release` report it: the summary, plus
@@ -4746,6 +4772,10 @@ struct ReleaseDetail {
     /// The release notes, as Markdown. Absent when there are none.
     #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<String>,
+    /// Each attached file's downloads, in the forge's order. A list rather than a map, because
+    /// Forgejo keeps same-named assets side by side.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    asset_downloads: Vec<AssetDownloads>,
 }
 
 /// Projects one raw asset object onto [`AssetSummary`].
@@ -4798,7 +4828,25 @@ fn slim_release(value: &Value) -> ReleaseSummary {
             .filter_map(|a| a.get("name").and_then(Value::as_str))
             .map(ToOwned::to_owned)
             .collect(),
+        downloads: asset_downloads_total(assets),
+        archive_downloads: value
+            .get("archive_download_count")
+            .filter(|v| v.is_object())
+            .map(|v| ArchiveDownloads {
+                zip: v.get("zip").and_then(Value::as_i64),
+                tar_gz: v.get("tar_gz").and_then(Value::as_i64),
+            }),
     }
+}
+
+/// The attached files' downloads added up: `Some(0)` for a release with no files, `None` when
+/// it has files but the forge reported no count for any of them.
+fn asset_downloads_total(assets: &[Value]) -> Option<i64> {
+    let counts: Vec<i64> = assets
+        .iter()
+        .filter_map(|a| a.get("download_count").and_then(Value::as_i64))
+        .collect();
+    (assets.is_empty() || !counts.is_empty()).then(|| counts.iter().sum())
 }
 
 /// Projects raw release objects down to [`ReleaseSummary`].
@@ -4820,6 +4868,19 @@ fn release_detail(value: &Value) -> ReleaseDetail {
         summary: slim_release(value),
         target_commitish: text("target_commitish"),
         body: text("body"),
+        asset_downloads: value
+            .get("assets")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|a| {
+                Some(AssetDownloads {
+                    name: a.get("name")?.as_str()?.to_owned(),
+                    download_count: a.get("download_count")?.as_i64()?,
+                })
+            })
+            .collect(),
     }
 }
 
@@ -6947,6 +7008,65 @@ mod tests {
             "asset detail leaked"
         );
         assert!(!json.contains("532480"), "asset size leaked");
+    }
+
+    /// Download counts as both forges send them (xojo-mcp v3.7.3 on Codeberg, 6 December 2026):
+    /// the list carries the files' total and Forgejo's source-archive counts, the single release
+    /// each file's count. Gitea sends no `archive_download_count`, and none is reported.
+    #[test]
+    fn releases_report_their_downloads() {
+        let forgejo = serde_json::json!({
+            "id": 13_845_194, "tag_name": "v3.7.3",
+            "archive_download_count": { "zip": 0, "tar_gz": 3 },
+            "assets": [
+                { "id": 1, "name": "xmcp.tar.gz", "download_count": 2 },
+                { "id": 2, "name": "xmcp.tar.gz.minisig", "download_count": 1 },
+                { "id": 3, "name": "xmcp.tar.gz.sha256", "download_count": 1 }
+            ]
+        });
+        let listed = serde_json::to_value(slim_release(&forgejo)).unwrap();
+        assert_eq!(listed["downloads"], 4);
+        assert_eq!(
+            listed["archive_downloads"],
+            serde_json::json!({ "zip": 0, "tar_gz": 3 })
+        );
+        assert!(
+            listed.get("asset_downloads").is_none(),
+            "per-file counts are get_release's, to keep the list small"
+        );
+
+        let one = serde_json::to_value(release_detail(&forgejo)).unwrap();
+        assert_eq!(
+            one["asset_downloads"],
+            serde_json::json!([
+                { "name": "xmcp.tar.gz", "download_count": 2 },
+                { "name": "xmcp.tar.gz.minisig", "download_count": 1 },
+                { "name": "xmcp.tar.gz.sha256", "download_count": 1 }
+            ])
+        );
+        assert_eq!(one["downloads"], 4);
+
+        let gitea = serde_json::json!({
+            "id": 5, "tag_name": "v0.9.0",
+            "assets": [{ "id": 9, "name": "tea.xz", "download_count": 7 }]
+        });
+        let listed = serde_json::to_value(slim_release(&gitea)).unwrap();
+        assert_eq!(listed["downloads"], 7);
+        assert!(listed.get("archive_downloads").is_none());
+
+        // No files: zero downloads of them. Files but no counts at all: unknown, so absent.
+        let bare = serde_json::json!({ "id": 1, "assets": [] });
+        assert_eq!(
+            serde_json::to_value(slim_release(&bare)).unwrap()["downloads"],
+            0
+        );
+        let uncounted = serde_json::json!({ "id": 1, "assets": [{ "id": 2, "name": "a" }] });
+        assert!(
+            serde_json::to_value(slim_release(&uncounted))
+                .unwrap()
+                .get("downloads")
+                .is_none()
+        );
     }
 
     #[test]

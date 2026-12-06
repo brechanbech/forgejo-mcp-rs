@@ -1384,6 +1384,35 @@ local-only, never offered by its remote server, and carried a parallel registrat
 Neither reason applies here: this server is local and stdio-only, and gates listing and
 calling on the one router.
 
+### Unreleased — release download counts
+
+Asked how many people had downloaded xojo-mcp's tarballs, a model in another session called
+`list_releases`, saw only asset names, concluded that "the MCP tool doesn't return download
+counts", and read them from Codeberg's API with curl. `list_release_assets` did return each
+file's `download_count`, but its description did not say so, and it takes one call per
+release. The counts were there and could not be found.
+
+- **`list_releases` and `get_release` carry `downloads`**, the attached files' counts added
+  up. One call now answers "how are the releases being downloaded". It is `0` for a release
+  with no files, and absent only when a release has files but the forge reported no count for
+  any of them, so an unknown is never shown as zero.
+- **`archive_downloads` (`zip`, `tar_gz`)**, from Forgejo's `archive_download_count`: the
+  generated source archives, which the web page lists as "Source code (ZIP)". Kept apart from
+  `downloads` because they are not files anyone attached. Gitea's release object has no such
+  field (checked on `gitea/tea`, 6 December 2026), so on Gitea it is absent, not zero.
+- **Each file's count is `get_release`'s** (`asset_downloads`, `{name, download_count}` in the
+  forge's order). It is a list, not a map, because Forgejo keeps same-named assets side by side.
+  `list_releases` stays without it: the per-asset detail is what made the unslimmed listing
+  66 KB for 15 `forgejo/forgejo` releases.
+- **The descriptions name the fields**, including `list_release_assets`' `download_count`,
+  since what a description leaves out a model assumes is missing.
+- **Live-tested on Codeberg, 6 December 2026**, on `brechanbech/xojo-mcp`: one
+  `list_releases` call gave all 12 releases' totals (v3.7.3 4, v3.7.2 6, v3.7.1 0, …) and
+  source-archive counts of 0, and `get_release` v3.7.2 gave 2 / 3 / 1 for the tarball,
+  `.minisig` and `.sha256`, each matching the forge's API read with curl. After the reconnect
+  Claude Code still showed the tools' old descriptions while the server answered with the new
+  fields, so a changed description may only reach a model in a fresh session.
+
 ## Error handling
 
 `ApiError`s map to MCP errors in `mcp_core::to_mcp`, keyed off `ApiError::is_caller_error`:
