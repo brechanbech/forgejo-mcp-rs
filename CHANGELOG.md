@@ -8,7 +8,7 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
-## [Unreleased]
+## [0.28.0] — 2026-12-06
 
 ### Changed
 - **Breaking: the server starts with a short tool list.** The tools are grouped in nine

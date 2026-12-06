@@ -1280,7 +1280,7 @@ Design notes:
   `forgejo/forgejo` listed 107 repository labels and 17 organization labels, with the archived
   and exclusive flags, and `gitea/tea` 32 labels.
 
-### Unreleased — toolsets
+### v0.28.0 — toolsets
 
 The server listed every tool: 75 by v0.27.5, about 99 KB of listing (roughly 25,000 tokens),
 and twice that with a Codeberg and a gitea.com server configured. Glama's review (December
@@ -1626,7 +1626,7 @@ what the instance-naming rule was reaching for.
 ### Toolsets
 
 Toolsets shipped ahead of forges, in single-instance mode (see
-[Unreleased — toolsets](#unreleased--toolsets)). Under forges they stay per server, so per
+[v0.28.0 — toolsets](#v0280--toolsets)). Under forges they stay per server, so per
 platform, since the listing is what the client sees and one server drives all its platform's
 forges through the same tools; the saved switches move from `toolsets-<host>` to
 `toolsets-forgejo` and `toolsets-gitea`, and `FORGEJO_TOOLSETS` becomes `FORGE_TOOLSETS`.
@@ -1762,8 +1762,11 @@ forges ship; a 0.x minor bump allows it, as long as the CHANGELOG says so first.
     their read tools' shapes. *(done)*
 20. **v0.26.0** — sort and filters on `list_issues` and `list_pull_requests`, with the
     filters the forges silently drop refused instead. *(done)*
-21. **Forges** — named forges in a forges file, one server per platform driving all of that
+21. **v0.28.0** — toolsets: a lean start (`account`, `repositories`, 19 tools) widened with
+    `enable_toolset` as work needs it, saved per instance, and `FORGEJO_TOOLSETS` for another
+    floor. *(done; verified live in Claude Code)*
+22. **Forges** — named forges in a forges file, one server per platform driving all of that
     platform's forges, a `forge_shop` argument on every tool, write mode per forge,
     `platform` in place of flavor, and credentials bound to the forge that issued them. See [Proposed: forges](#proposed-forges). *(proposed,
     on the roadmap only; waiting for self-hosted instances to test against)*
-22. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.
+23. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.
