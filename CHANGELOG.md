@@ -8,6 +8,28 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
+## [Unreleased]
+
+### Changed
+- **Breaking: the server starts with a short tool list.** The tools are grouped in nine
+  toolsets (`account`, `repositories`, `files`, `branches`, `issues`, `pull_requests`,
+  `actions`, `releases`, `push_mirrors`), and only the sets that are on are listed: by default
+  `account` and `repositories`, plus the write-mode and toolset switches. That is 19 tools in
+  about 22 KB of listing, down from 75 in about 99 KB. A tool whose set is off is refused if
+  called, naming the set. Set `FORGEJO_TOOLSETS=all` to list every tool as before.
+- The tool listing's `cacheScope` is private rather than public, since it now depends on the
+  user's saved toolsets.
+
+### Added
+- `list_toolsets`, `enable_toolset`, `disable_toolset` and `reset_toolsets`. A model switches
+  a set on when a task needs it and tells the user; the server sends
+  `notifications/tools/list_changed` (and declares `tools.listChanged`), so the client picks up
+  the new tools without a reconnect. Switches are saved per instance in
+  `$XDG_STATE_HOME/forgejo-mcp-rs/toolsets-<host>` (or `~/.local/state/…`), so the next
+  session starts with the same sets. 79 tools in all.
+- `FORGEJO_TOOLSETS` sets the starting toolsets (comma-separated, or `all`); an unknown name
+  stops startup.
+
 ## [0.27.5] — 2026-12-05
 
 ### Added

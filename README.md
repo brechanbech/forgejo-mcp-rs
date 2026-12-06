@@ -16,7 +16,9 @@ Forgejo/Gitea REST API.
 > `create_pull_request`, the pull-request review cycle, `merge_pull_request`,
 > `create_or_update_file`, `delete_file`, `delete_repo`, `migrate_repo`, push-mirror
 > management, `dispatch_workflow`, `cancel_workflow_run` and `rerun_workflow`) gated behind a separate write token and a deliberate,
-> time-boxed **write mode**. See [`SPECIFICATION.md`](SPECIFICATION.md) for the full design.
+> time-boxed **write mode**. The tools come in **toolsets** listed as a task needs them (since
+> v0.28), starting with 19 of the 79. See [`SPECIFICATION.md`](SPECIFICATION.md) for the full
+> design.
 
 It speaks the Forgejo REST API directly through a small, in-house client (`src/forgejo/client.rs`,
 over the `src/mcp_core/` transport) — an **independent implementation over the documented
@@ -64,6 +66,7 @@ The server is configured by environment variables:
 | `FORGEJO_UPLOAD_MAX_MB` | no | `100` | Ceiling on one uploaded asset (MiB). The file is read into memory to be sent. |
 | `FORGEJO_DOWNLOAD_ROOT` | no | — | Directory `download_attachment` saves files under. Images and short text come back inline without it; **saving anything else is disabled while this is unset** — see [Downloading attachments](#downloading-attachments). |
 | `FORGEJO_DOWNLOAD_MAX_MB` | no | `100` | Ceiling on one saved download (MiB). The file is held in memory before it is written. |
+| `FORGEJO_TOOLSETS` | no | `account,repositories` | The toolsets listed at the start, comma-separated, or `all`. An unknown name stops startup. See [Toolsets](#toolsets-always-listed). |
 | `FORGEJO_URL` | no | `https://codeberg.org` | Instance base URL. |
 | `FORGEJO_FLAVOR` | no | `auto` | `forgejo`, `gitea`, or `auto` to detect from the instance version. Only the Actions (CI) tools consult it — see [Forgejo and Gitea](#forgejo-and-gitea). |
 
@@ -219,9 +222,35 @@ Logs go to **stderr** (stdout is the MCP transport); control verbosity with `RUS
 
 ## Tools
 
-Grouped by subject. The second column marks the tools that need write mode.
+Grouped by subject. The second column marks the tools that need write mode, and each heading
+names the toolset its tools belong to.
 
-### Account and instance
+### Toolsets (always listed)
+
+The 79 tools come in nine toolsets, and the server lists only the sets that are on. By default
+that is `account` and `repositories`, plus the write-mode and toolset switches: 19 tools, about
+22 KB of listing instead of about 103 KB. When a task needs a tool from a set that is off, the
+model finds it with `list_toolsets`, switches the set on with `enable_toolset` and tells you;
+the server sends `notifications/tools/list_changed`, so the client picks the new tools up
+without a reconnect.
+
+A switch is saved, so the next session starts with the same sets: in
+`$XDG_STATE_HOME/forgejo-mcp-rs/toolsets-<host>`, or `~/.local/state/forgejo-mcp-rs/…` when
+that is unset, one file per instance (so the Codeberg and gitea.com servers keep separate
+sets). The file is plain text, holds toolset names and dates only, and can be edited or deleted
+by hand. To start from a different floor, set `FORGEJO_TOOLSETS` (`issues,pull_requests`, or
+`all` for every tool); saved switches apply on top of it.
+
+A tool whose set is off is refused if called, with the set that would let it through.
+Switching a set on grants nothing: its write tools still need the write token and write mode.
+
+| Tool |  | Notes |
+|---|---|---|
+| `list_toolsets` | read | Every set: on or off, default or switched (and when), what it covers, its tools; and where switches are saved |
+| `enable_toolset` / `disable_toolset` |  | Switch a set on or off (`toolset`: `account`, `repositories`, `files`, `branches`, `issues`, `pull_requests`, `actions`, `releases`, `push_mirrors`) and save it |
+| `reset_toolsets` |  | Back to the default sets; deletes the saved switches |
+
+### Account and instance (`account`)
 
 | Tool |  | Notes |
 |---|---|---|
@@ -231,14 +260,14 @@ Grouped by subject. The second column marks the tools that need write mode.
 | `list_notifications` | read | Your notification threads, slimmed (`all=true` for read+unread) |
 | `list_keys` | read | An account's SSH and GPG keys (omit `username` for yourself). `verified` decides whether a signature can verify at all — but **Gitea omits the field on SSH keys**, so absent means unreported, not unverified. GPG entries carry the addresses the key covers and whether each is activated |
 
-### Write-mode switches
+### Write-mode switches (always listed)
 
 | Tool |  | Notes |
 |---|---|---|
 | `write_status` | read | Report write-mode state (token configured? active? minutes left?) |
 | `enable_write_mode` / `disable_write_mode` |  | Enter/leave the time-boxed write mode |
 
-### Repositories
+### Repositories (`repositories`)
 
 | Tool |  | Notes |
 |---|---|---|
@@ -250,7 +279,7 @@ Grouped by subject. The second column marks the tools that need write mode.
 | `delete_repo` | **write** | Delete a repo (needs `confirm = "owner/repo"`) |
 | `migrate_repo` | **write** | Copy a repo in from **another** instance — the only tool that carries issues/PRs across instances. Answers once the import has finished, and names any empty repository a failure left behind; leaves the source untouched; credential from `FORGEJO_MIGRATE_TOKEN` |
 
-### Files
+### Files (`files`)
 
 | Tool |  | Notes |
 |---|---|---|
@@ -259,7 +288,7 @@ Grouped by subject. The second column marks the tools that need write mode.
 | `create_or_update_file` | **write** | Create a file, or replace its content, as one commit (owner/repo/path/content as UTF-8 text). Pass the current `sha` from `get_file_contents` to update; a stale one is refused. Optional `message`, `branch`, `new_branch` |
 | `delete_file` | **write** | Delete a file as one commit (owner/repo/path/sha). Optional `message`, `branch`, `new_branch` |
 
-### Branches and commits
+### Branches and commits (`branches`)
 
 | Tool |  | Notes |
 |---|---|---|
@@ -272,7 +301,7 @@ Grouped by subject. The second column marks the tools that need write mode.
 | `get_commit_statuses` | read | Individual statuses against a commit/branch/tag: context, status, description, `target_url`. `get_combined_status` rolls these into one verdict |
 | `get_combined_status` | read | The rolled-up CI verdict for a ref — one state plus the latest per check. The tool for "did CI pass?"; `get_commit_statuses` gives the transition history |
 
-### Issues
+### Issues (`issues`)
 
 | Tool |  | Notes |
 |---|---|---|
@@ -289,7 +318,7 @@ For example, stage `screenshot.png` inside `FORGEJO_UPLOAD_ROOT` and call
 Use `asset.browser_download_url` in Markdown as `![Screenshot](url)`. To attach it to a specific
 comment instead, pass its `comment_id` from `list_issue_comments` in place of `index`.
 
-### Labels and milestones
+### Labels and milestones (`issues`)
 
 | Tool |  | Notes |
 |---|---|---|
@@ -305,7 +334,7 @@ comment instead, pass its `comment_id` from `list_issue_comments` in place of `i
 Issues take labels by name (`create_issue`, `edit_issue`) and milestones by id; `list_issues`
 filters by label name and milestone title.
 
-### Pull requests
+### Pull requests (`pull_requests`)
 
 | Tool |  | Notes |
 |---|---|---|
@@ -323,7 +352,7 @@ filters by label name and milestone title.
 | `request_pull_request_reviewers` | **write** | Ask users (`reviewers`) or teams (`team_reviewers`) for a review, or withdraw the requests with `cancel: true`. Answers with who is requested now |
 | `merge_pull_request` | **write** | Merge a PR (owner/repo/index): `style` merge/rebase/rebase-merge/squash/fast-forward-only, optional title/message, `delete_branch`, and a `head_sha` guard that refuses the merge if the head moved. Answers with the PR as it now stands |
 
-### Actions (CI)
+### Actions (CI) (`actions`)
 
 | Tool |  | Notes |
 |---|---|---|
@@ -335,7 +364,7 @@ filters by label name and milestone title.
 | `cancel_workflow_run` | **write** | Cancel a pending or running run (owner/repo/`run_id`); answers with the run as it now stands. Forgejo 16+ |
 | `rerun_workflow` | **write** | Rerun a finished run, or with `job_id` one job and the jobs that depend on it; answers with the run. Forgejo 17+ — an instance without the endpoint is reported as such, with its version, and nothing is rerun |
 
-### Releases
+### Releases (`releases`)
 
 | Tool |  | Notes |
 |---|---|---|
@@ -347,7 +376,7 @@ filters by label name and milestone title.
 | `upload_release_asset` | **write** | Attach a **local file** to a release. Confined to `FORGEJO_UPLOAD_ROOT`; disabled entirely when that is unset |
 | `delete_release_asset` | **write** | Remove one asset by `attachment_id` — needed to replace a same-named file, which Forgejo would otherwise keep alongside |
 
-### Push mirrors
+### Push mirrors (`push_mirrors`)
 
 | Tool |  | Notes |
 |---|---|---|
@@ -446,7 +475,8 @@ reports:
   `{FORGEJO_DOWNLOAD_ROOT}/{owner}/{repo}/{attachment_id}/{name}`, and the path is returned. The
   id keeps two same-named files apart; a repeat download overwrites the same file.
 
-Saving is the only thing the server writes to the local disk, so it follows the upload rules:
+Apart from its own small [toolsets](#toolsets-always-listed) file, saving is the only thing the
+server writes to the local disk, so it follows the upload rules:
 
 - **Off unless configured.** With `FORGEJO_DOWNLOAD_ROOT` unset, inline downloads still work and
   everything else is refused, naming the variable to set.

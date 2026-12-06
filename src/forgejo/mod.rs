@@ -6,6 +6,7 @@
 pub(crate) mod client;
 pub(crate) mod server;
 pub(crate) mod tools;
+pub(crate) mod toolsets;
 
 use anyhow::Context as _;
 use rmcp::{ServiceExt as _, transport::stdio_pipes};

@@ -9,10 +9,11 @@ use std::sync::Arc;
 use crate::mcp_core::{Elevation, TokenEnv, json_result, resolve_tokens, tool_list_result};
 use anyhow::Context as _;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, ListToolsResult, PaginatedRequestParams,
-    ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_handler, tool_router};
@@ -21,6 +22,7 @@ use zeroize::Zeroizing;
 
 use super::client::{Flavor, Forge};
 use super::tools;
+use super::toolsets::{self, Toolset, ToolsetState};
 
 /// Default Forgejo instance — Codeberg.
 const DEFAULT_URL: &str = "https://codeberg.org";
@@ -64,6 +66,9 @@ pub struct ForgejoMcp {
     /// `FORGEJO_DOWNLOAD_MAX_MB`. The only local-disk write this server performs, so it stays off
     /// until a root is configured; inline downloads need no root.
     download: Arc<tools::DownloadPolicy>,
+    /// Which toolsets are listed and callable, from `FORGEJO_TOOLSETS` and the saved switches.
+    /// Shared by every handler clone, so a switch made through one holds for all.
+    toolsets: Arc<ToolsetState>,
 }
 
 impl std::fmt::Debug for ForgejoMcp {
@@ -167,6 +172,28 @@ impl ForgejoMcp {
             .filter(|mb| *mb > 0)
             .unwrap_or(DEFAULT_DOWNLOAD_MAX_MB);
 
+        // The floor the server lists from, and the switches saved for this instance on top.
+        // A typo in FORGEJO_TOOLSETS stops startup: quietly listing fewer tools than intended
+        // would look like a broken server.
+        let floor = match std::env::var("FORGEJO_TOOLSETS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                toolsets::parse_floor(&raw).map_err(|e| anyhow::anyhow!(e))?
+            }
+            _ => toolsets::BARE_DEFAULT.into_iter().collect(),
+        };
+        let toolset_state = ToolsetState::load(
+            floor,
+            toolsets::state_path(
+                &url,
+                std::env::var_os("XDG_STATE_HOME"),
+                std::env::var_os("HOME"),
+            ),
+        );
+        tracing::info!(
+            target: "forgejo_mcp.startup",
+            toolsets = ?toolset_state.live().iter().map(|s| s.name()).collect::<Vec<_>>(),
+        );
+
         Ok(Self {
             tool_router: Self::tool_router(),
             forgejo: Arc::new(forgejo),
@@ -181,6 +208,7 @@ impl ForgejoMcp {
                 root: download_root,
                 max_bytes: download_max_mb.saturating_mul(1024 * 1024),
             }),
+            toolsets: Arc::new(toolset_state),
         })
     }
 
@@ -212,6 +240,90 @@ impl ForgejoMcp {
     /// A short note about the current window, appended to write results.
     fn window_note(&self) -> String {
         self.elevation.window_note()
+    }
+
+    /// The tools listed now: the router's, less those of toolsets that are off.
+    fn listed_tools(&self) -> Vec<rmcp::model::Tool> {
+        self.tool_router
+            .list_all()
+            .into_iter()
+            .filter(|tool| self.toolsets.is_listed(&tool.name))
+            .collect()
+    }
+
+    /// The refusal for a call to a tool whose toolset is off, naming the set that would let it
+    /// through. The router alone would answer "tool not found", which sends a model looking for
+    /// a tool that exists.
+    fn refusal(&self, tool: &str) -> Option<McpError> {
+        let set = Toolset::of(tool)?;
+        if self.toolsets.is_listed(tool) {
+            return None;
+        }
+        Some(McpError::invalid_params(
+            format!(
+                "{tool} is in the `{}` toolset, which is off on this server. Call \
+                 enable_toolset with toolset `{}` to switch it on, then tell the user.",
+                set.name(),
+                set.name()
+            ),
+            None,
+        ))
+    }
+
+    /// Switches a set, tells the client its tool list changed, and reports with a note for the
+    /// user.
+    async fn switch_toolset(
+        &self,
+        set: Toolset,
+        on: bool,
+        peer: &rmcp::Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let switched = self.toolsets.switch(set, on, &toolsets::today());
+        if switched.changed {
+            notify_tool_list_changed(peer).await;
+        }
+        let instance = self.forgejo.base_url();
+        let name = set.name();
+        let count = set.tools().len();
+        let floor = self.toolsets.floor_phrase();
+        let state = if on { "on" } else { "off" };
+        let note = match (&switched.changed, &switched.not_saved) {
+            (false, _) => {
+                format!("Toolset {name} was already {state} for {instance}; nothing changed.")
+            }
+            (true, None) => {
+                let effect = if on {
+                    "Its tools can be called now."
+                } else {
+                    "Its tools are no longer listed, and are refused if called."
+                };
+                format!(
+                    "Toolset {name} ({count} tools) is now {state} for {instance}, and saved as \
+                     part of this server's default on this machine, so later sessions start \
+                     with it {state}. {effect} Tell the user which toolset was switched {state}. \
+                     reset_toolsets goes back to the default ({floor})."
+                )
+            }
+            (true, Some(why)) => format!(
+                "Toolset {name} ({count} tools) is now {state} for {instance} for this session \
+                 only: it could not be saved ({why}). Tell the user which toolset was switched \
+                 {state}, and that it will not last beyond this session."
+            ),
+        };
+        json_result(&serde_json::json!({
+            "instance": instance,
+            "switched": switched,
+            "note": note,
+        }))
+    }
+}
+
+/// Sends `notifications/tools/list_changed`, so a client re-lists rather than waiting out the
+/// listing's cache. A client that misses it still learns the change from the tool's reply, and
+/// the gate is at call time either way.
+async fn notify_tool_list_changed(peer: &rmcp::Peer<RoleServer>) {
+    if let Err(e) = peer.notify_tool_list_changed().await {
+        tracing::warn!(target: "forgejo_mcp.toolsets", error = %e, "could not send tools/list_changed");
     }
 }
 
@@ -706,6 +818,101 @@ impl ForgejoMcp {
             "write_mode_active": false,
             "instance": instance,
             "note": format!("Write mode is off; {instance} is read-only again."),
+        }))
+    }
+
+    // --- toolsets (which groups of tools are listed) ---
+
+    /// Lists the toolsets and where each stands.
+    #[tool(
+        title = "List toolsets",
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "List the toolsets this server's tools are grouped in: each set's name, whether it is on, whether that is the default or was switched (and when), what it covers and its tools. Only the tools of sets that are on are listed and callable; the write-mode and toolset switches are always listed. Call it when a task needs a tool you do not see, then enable_toolset. Changes nothing and does not contact the forge."
+    )]
+    async fn list_toolsets(&self) -> Result<CallToolResult, McpError> {
+        json_result(&serde_json::json!({
+            "instance": self.forgejo.base_url(),
+            "default": self.toolsets.floor_phrase(),
+            "saved_in": self.toolsets.path().map(|p| p.display().to_string()),
+            "always_listed": toolsets::ALWAYS_LISTED,
+            "toolsets": self.toolsets.overview(),
+        }))
+    }
+
+    /// Switches a toolset on and saves it.
+    #[tool(
+        title = "Enable a toolset",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = "Switch a toolset on so its tools are listed and can be called, and save that as part of this server's default on this machine. Use it without asking first when a task needs a tool from a set that is off (list_toolsets shows which set has it), then tell the user which set came on, as the reply's `note` says. The tools can be called at once, by name, even before the client re-lists them. Grants nothing: write tools still need write mode. Does not contact the forge."
+    )]
+    async fn enable_toolset(
+        &self,
+        Parameters(params): Parameters<toolsets::ToolsetParams>,
+        peer: rmcp::Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.switch_toolset(params.toolset, true, &peer).await
+    }
+
+    /// Switches a toolset off and saves it.
+    #[tool(
+        title = "Disable a toolset",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = "Switch a toolset off so its tools are no longer listed and are refused if called, and save that as part of this server's default on this machine. Use it when the user asks for fewer tools, and tell them which set went off. Does not contact the forge."
+    )]
+    async fn disable_toolset(
+        &self,
+        Parameters(params): Parameters<toolsets::ToolsetParams>,
+        peer: rmcp::Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.switch_toolset(params.toolset, false, &peer).await
+    }
+
+    /// Goes back to the default toolsets.
+    #[tool(
+        title = "Reset toolsets",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = "Go back to the default toolsets (account and repositories, unless the server's FORGEJO_TOOLSETS names others) and delete the switches saved for this server on this machine. Use it when the user wants the short tool list back; tell them, as the reply's `note` says. Does not contact the forge."
+    )]
+    async fn reset_toolsets(
+        &self,
+        peer: rmcp::Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let reset = self.toolsets.reset();
+        let instance = self.forgejo.base_url();
+        let floor = self.toolsets.floor_phrase();
+        if !reset.switched_off.is_empty() || !reset.switched_on.is_empty() {
+            notify_tool_list_changed(&peer).await;
+        }
+        let note = match &reset.not_saved {
+            None => format!(
+                "Toolsets for {instance} are back to the default ({floor}), and the saved \
+                 switches are deleted. Tell the user."
+            ),
+            Some(why) => format!(
+                "Toolsets for {instance} are back to the default ({floor}) for this session, \
+                 but the saved switches could not be deleted ({why}), so the next session will \
+                 start from them again. Tell the user."
+            ),
+        };
+        json_result(&serde_json::json!({
+            "instance": instance,
+            "reset": reset,
+            "note": note,
         }))
     }
 
@@ -1568,7 +1775,12 @@ impl ServerHandler for ForgejoMcp {
         // 3.5); rmcp negotiates down to an older client's version.
         // ServerConfig is #[non_exhaustive], so mutate a Default rather than use a struct literal.
         let mut info = ServerConfig::default();
-        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        // listChanged: the listing follows the toolsets, and the toolset switches announce each
+        // change with notifications/tools/list_changed.
+        info.capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_tool_list_changed()
+            .build();
         // NOT Default: `Implementation::from_build_env` expands `env!` inside rmcp, so it names
         // the SDK ("rmcp 3.8.0") rather than this server. Clients see this in `server/discover`.
         // The crate, the binary, and the server all share the name.
@@ -1578,6 +1790,13 @@ impl ServerHandler for ForgejoMcp {
              (user, repos, issues, pull requests, search). Configured via FORGEJO_URL and \
              FORGEJO_TOKEN; the instance flavor is detected automatically and can be pinned \
              with FORGEJO_FLAVOR. \
+             Tools come in toolsets (account, repositories, files, branches, issues, \
+             pull_requests, actions, releases, push_mirrors), and only the sets that are on are \
+             listed: by default account and repositories. When a task needs a tool you do not \
+             see, call list_toolsets to find its set, switch it on with enable_toolset without \
+             asking first, and tell the user which set came on; it stays on in later sessions \
+             until disable_toolset or reset_toolsets. The tools named below may belong to sets \
+             that are off. \
              The server is READ-ONLY by default. Repository writes (create_repo, edit_repo, \
              delete_repo) \
              require BOTH a configured write token and deliberately entering write mode via \
@@ -1647,8 +1866,8 @@ impl ServerHandler for ForgejoMcp {
         info
     }
 
-    /// Overrides the `#[tool_handler]`-generated body solely to attach the `2026-07-28` cache
-    /// hints; the tool set itself is still whatever the router holds. See [`tool_list_result`].
+    /// Overrides the `#[tool_handler]`-generated body to list only the toolsets that are on, and
+    /// to attach the `2026-07-28` cache hints. See [`tool_list_result`].
     ///
     /// Not `async fn`: there is nothing to await, so return a ready future directly (clippy's
     /// `unused_async_trait_impl`).
@@ -1657,13 +1876,39 @@ impl ServerHandler for ForgejoMcp {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, McpError>> {
-        std::future::ready(Ok(tool_list_result(self.tool_router.list_all())))
+        std::future::ready(Ok(tool_list_result(self.listed_tools())))
+    }
+
+    /// Overrides the generated body to refuse a tool whose toolset is off. The listing is only
+    /// what a client is shown; this is what holds, for a client still caching an older list.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if let Some(refusal) = self.refusal(&request.name) {
+            return Err(refusal);
+        }
+        let call = ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
+    }
+
+    /// As [`list_tools`](Self::list_tools): a tool whose toolset is off is not there.
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        if self.toolsets.is_listed(name) {
+            self.tool_router.get(name).cloned()
+        } else {
+            None
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, ContentBlock, Elevation, Flavor, Forge, ForgejoMcp, MAX_WRITE_MINUTES, Url};
+    use super::{
+        Arc, ContentBlock, Elevation, Flavor, Forge, ForgejoMcp, MAX_WRITE_MINUTES, Toolset,
+        ToolsetState, Url, toolsets,
+    };
 
     /// A server with dummy clients (no network is touched by the logic under test). The
     /// write-mode gating itself is tested in `crate::mcp_core::Elevation`; here we only cover the
@@ -1702,6 +1947,8 @@ mod tests {
                 root: None,
                 max_bytes: 100 * 1024 * 1024,
             }),
+            // Every set on and nothing saved: the tool tests here are about the tools.
+            toolsets: Arc::new(ToolsetState::load(Toolset::ALL.into_iter().collect(), None)),
         }
     }
 
@@ -1823,6 +2070,74 @@ mod tests {
                 None => panic!("{name}: read_only_hint"),
             }
         }
+    }
+
+    /// The toolset lists are hand-written, so they are held to the router: every registered tool
+    /// is in exactly one set or always listed, and every name in them is a real tool. A new tool
+    /// left out of every set would be listed always, quietly growing the lean default.
+    #[test]
+    fn every_tool_is_in_one_toolset_or_always_listed() {
+        let registered: std::collections::BTreeSet<String> = ForgejoMcp::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect();
+        let mut named = std::collections::BTreeSet::new();
+        for tool in Toolset::ALL
+            .iter()
+            .flat_map(|set| set.tools().iter())
+            .chain(toolsets::ALWAYS_LISTED.iter())
+        {
+            assert!(named.insert((*tool).to_owned()), "{tool} is named twice");
+        }
+        assert_eq!(named, registered);
+    }
+
+    /// The bare default is what a directory or a new user sees: account and repositories, the
+    /// write-mode switches and the toolset switches.
+    #[test]
+    fn the_default_lists_account_repositories_and_the_switches() {
+        let mut s = server(true);
+        s.toolsets = Arc::new(ToolsetState::load(
+            toolsets::BARE_DEFAULT.into_iter().collect(),
+            None,
+        ));
+        let listed: Vec<String> = s
+            .listed_tools()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect();
+        assert_eq!(listed.len(), 5 + 7 + toolsets::ALWAYS_LISTED.len());
+        for tool in ["whoami", "get_repo", "write_status", "enable_toolset"] {
+            assert!(listed.iter().any(|t| t == tool), "{tool} missing");
+        }
+        assert!(!listed.iter().any(|t| t == "get_issue"));
+    }
+
+    /// A call to a tool whose set is off is refused with the set that would let it through,
+    /// rather than the router's bare "tool not found"; switching the set on lets it through.
+    #[test]
+    fn a_tool_in_a_set_that_is_off_is_refused_with_its_set() {
+        let mut s = server(true);
+        s.toolsets = Arc::new(ToolsetState::load(
+            toolsets::BARE_DEFAULT.into_iter().collect(),
+            None,
+        ));
+        let refusal = s.refusal("merge_pull_request").expect("refused");
+        assert!(
+            refusal.message.contains("`pull_requests`"),
+            "{}",
+            refusal.message
+        );
+        assert!(refusal.message.contains("enable_toolset"));
+        assert!(s.refusal("get_repo").is_none());
+        assert!(s.refusal("enable_write_mode").is_none(), "always listed");
+        assert!(s.refusal("no_such_tool").is_none(), "left to the router");
+        assert!(rmcp::ServerHandler::get_tool(&s, "merge_pull_request").is_none());
+
+        s.toolsets.switch(Toolset::PullRequests, true, "2026-12-06");
+        assert!(s.refusal("merge_pull_request").is_none());
+        assert!(rmcp::ServerHandler::get_tool(&s, "merge_pull_request").is_some());
     }
 
     /// The tools that can overwrite or remove something on the forge. Pinned so that a new

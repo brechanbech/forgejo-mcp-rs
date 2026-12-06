@@ -1280,6 +1280,110 @@ Design notes:
   `forgejo/forgejo` listed 107 repository labels and 17 organization labels, with the archived
   and exclusive flags, and `gitea/tea` 32 labels.
 
+### Unreleased — toolsets
+
+The server listed every tool: 75 by v0.27.5, about 99 KB of listing (roughly 25,000 tokens),
+and twice that with a Codeberg and a gitea.com server configured. Glama's review (December
+2026) called the count "an extreme mismatch for a single MCP server", with "a high discovery
+and selection burden", and suggested domain-focused servers or sub-surfaces. Claude Code hides
+most of that cost by loading MCP tools by name and fetching a schema only when it is used, but
+that is the client's doing; a client without it loads the whole listing into every
+conversation, and some cap the tools they load across all servers.
+
+Toolsets are the sub-surfaces. The server now starts lean and takes on groups of tools as a
+task calls for them, and remembers what it was given. Splitting into separate servers was set
+aside: the work crosses domains (a failing pull request means pull requests, Actions, files and
+issues), so the user would install most of them anyway and the total listing would not shrink;
+each would need its own configuration entry, tokens and write mode; and each would be another
+crate and registry entry.
+
+The sets follow the README's grouping:
+
+| Toolset | Tools |
+|---|---|
+| `account` | `whoami`, `version`, `list_orgs`, `list_notifications`, `list_keys` |
+| `repositories` | `list_my_repos`, `search_repos`, `get_repo`, `create_repo`, `edit_repo`, `delete_repo`, `migrate_repo` |
+| `files` | `get_repo_tree`, `get_file_contents`, `create_or_update_file`, `delete_file` |
+| `branches` | branches, protections and commits, with their statuses (8) |
+| `issues` | the issue tools, comments, attachments, labels and milestones (16) |
+| `pull_requests` | the pull-request tools, reviews and merging (14) |
+| `actions` | workflow runs, jobs, logs, dispatch, cancel and rerun (7) |
+| `releases` | releases and their assets (7) |
+| `push_mirrors` | the four push-mirror tools |
+
+Always listed, whatever the sets: `write_status`, `enable_write_mode`, `disable_write_mode`,
+and the four toolset tools. `download_attachment` sits in `issues` although it also fetches
+release assets; the `releases` summary in `list_toolsets` says so.
+
+| Tool | Does | Annotations |
+|---|---|---|
+| `list_toolsets` | every set, whether it is on, default or switched and when, what it covers, its tools, and where switches are saved | read-only, not open-world |
+| `enable_toolset` | switches a set on and saves it | not destructive, idempotent, not open-world |
+| `disable_toolset` | switches a set off and saves it | not destructive, idempotent, not open-world |
+| `reset_toolsets` | back to the floor; deletes the saved switches | not destructive, idempotent, not open-world |
+
+Design notes:
+
+- **Three layers.** The *floor* is `account` and `repositories`, or what `FORGEJO_TOOLSETS`
+  names (`issues,pull_requests`, or `all`); an unknown name stops startup, with the valid ones.
+  The *saved switches* are departures from the floor (`+issues`, `-repositories`), with the
+  date of each. The *live set* is the floor with the switches applied. Saving departures rather
+  than the whole set means a later change to `FORGEJO_TOOLSETS` composes with what was saved
+  instead of being masked by it. Switching a set back to its floor state removes its line;
+  with no lines left the file is deleted.
+- **Saved per instance, per user, per machine**, in
+  `$XDG_STATE_HOME/forgejo-mcp-rs/toolsets-<host>` or `~/.local/state/forgejo-mcp-rs/…`
+  (a relative `XDG_STATE_HOME` is ignored, as the XDG spec says). The key is the instance's
+  host, port and path, so the Codeberg and gitea.com servers keep separate sets, and two
+  entries for one instance share one. Without either variable, switches last for the session
+  and the reply says so. The file holds names and dates, never a credential. Besides attachments saved under
+  `FORGEJO_DOWNLOAD_ROOT`, it is the only file this server writes (the security model's "never
+  written to a file" is about tokens, and stays true). It is written atomically, through a temporary file
+  renamed over it; if two sessions switch at once, the later write wins, which is harmless for
+  a list of names. A line naming no toolset is logged and skipped, never fatal, since the file
+  is meant to be edited by hand.
+- **The model switches without asking, and tells the user.** The instructions and
+  `enable_toolset`'s description say to switch a needed set on without asking first; the
+  reply's `note` names the set, its tool count, the instance, that it is saved, and
+  `reset_toolsets` as the way back, and asks the model to relay it, as the write-mode notes do.
+  `enable_toolset` changes saved state, so it is not marked read-only: that would be untrue.
+  Whether a client asks before running it is the client's policy.
+- **The listing changes, and the client is told.** The server declares
+  `capabilities.tools.listChanged` and sends `notifications/tools/list_changed` after each
+  change. The listing's `cacheScope` is now private (it depends on the user's saved switches)
+  and its five-minute `ttlMs` bounds only a client that ignores the notification.
+- **The gate is at call time.** `call_tool` and `get_tool` consult the live set, so a client
+  holding an older list cannot call a tool switched off, and one switched on can be called by
+  name before the client re-lists. A refusal names the set that would let the call through
+  ("list_workflow_runs is in the `actions` toolset, which is off …"), not the router's bare
+  "tool not found", which would send a model looking for a tool that exists.
+- **Switching a set on grants nothing.** Its write tools still need a write token and write
+  mode, exactly as before.
+- **Held to the router.** The toolset lists are written by hand, so a test checks that every
+  registered tool is in exactly one set or always listed, and that every name in them is a
+  real tool. A new tool left out would otherwise be listed always, quietly growing the default.
+- **Annotations stay per tool; descriptions stay whole.** Merging tools (`issue(action: …)`)
+  was set aside: `readOnlyHint` and `destructiveHint` describe a whole tool, so a merged tool
+  would declare its most destructive action and clients that auto-approve reads would stop
+  doing so. Trimming the descriptions was set aside too: the long ones carry findings from live
+  tests that a caller needs at the moment of the call.
+- **Size.** The default lists 19 tools in about 22 KB (from 75 in about 99 KB); `all` lists
+  79 in about 103 KB. Measured over stdio with a dummy token.
+- **Upgrading.** This is the 0.x breaking slot: a server that listed everything now starts
+  with 19 tools. `FORGEJO_TOOLSETS=all` restores the old listing.
+- **Live-tested in Claude Code, 6 December 2026**, with the Codeberg and gitea.com servers.
+  On reconnect each dropped 60 tools and listed 19. `enable_toolset("issues")` on gitea.com
+  brought its 16 tools into the session at once, with no reconnect, and `list_labels` was
+  called through one of them; `reset_toolsets` removed them again the same way and deleted
+  the saved file. Claude Code acts on `notifications/tools/list_changed`, so the lean default
+  costs a model one `enable_toolset` call, not a restart.
+
+GitHub's MCP server had dynamic toolsets (`enable_toolset`, `list_available_toolsets`,
+`get_toolset_tools`) and removed them in v1.1.0, May 2026 (pull request #2512): they were
+local-only, never offered by its remote server, and carried a parallel registration path.
+Neither reason applies here: this server is local and stdio-only, and gates listing and
+calling on the one router.
+
 ## Error handling
 
 `ApiError`s map to MCP errors in `mcp_core::to_mcp`, keyed off `ApiError::is_caller_error`:
@@ -1521,112 +1625,11 @@ what the instance-naming rule was reaching for.
 
 ### Toolsets
 
-A server lists every tool today: 75 of them, about 99 KB of listing (roughly 25,000 tokens),
-and twice that across the two servers. Directory reviews (Glama) call that too many, and some
-clients cap how many tools they will load across all their servers. Under forges, a server
-starts lean and takes on groups of tools as the work calls for them, and remembers what it was
-given.
-
-The groups are the ones the README already sorts the tools into:
-
-| Toolset | Tools |
-|---|---|
-| `account` | `whoami`, `version`, `list_orgs`, `list_notifications`, `list_keys` |
-| `repositories` | `list_my_repos`, `search_repos`, `get_repo`, `create_repo`, `edit_repo`, `delete_repo`, `migrate_repo` |
-| `files` | `get_repo_tree`, `get_file_contents`, `create_or_update_file`, `delete_file` |
-| `branches` | branches, protections and commits, with their statuses |
-| `issues` | the issue tools and comments, labels and milestones |
-| `pull_requests` | the pull-request tools, reviews and merging |
-| `actions` | workflow runs, jobs, logs, dispatch, cancel and rerun |
-| `releases` | releases and their assets |
-| `push_mirrors` | the four push-mirror tools |
-
-#### Three layers
-
-- **The bare default** is `account` and `repositories`. `FORGE_TOOLSETS` in a server entry
-  replaces it, for anyone who wants a different floor
-  (`FORGE_TOOLSETS=account,repositories,issues`, or `all`). An unknown name refuses startup,
-  with the valid ones.
-- **The saved set** is what the server has taken on since: the bare default plus every set
-  enabled, minus every set disabled. It is kept per server (so per platform), in the user's home
-  directory, so it is per user and per machine: `~/.local/state/forgejo-mcp-rs/toolsets-forgejo`
-  and `…/toolsets-gitea`, or under `$XDG_STATE_HOME` when that is set.
-- **The live set** is what the server lists now. At startup it is the saved set if there is one,
-  otherwise the bare default.
-
-The saved set holds toolset names and nothing else, never a credential. It is the first thing
-this server writes to disk; the security model's "never written to a file" is about tokens, and
-stays true. The file is written atomically, and if two sessions change it at once the later
-write wins, which is harmless for a list of names. It is plain text, so it can also be read,
-edited or deleted by hand.
-
-#### Changing the set while the server runs
-
-Four tools, always listed whatever the set, alongside the write-mode switches and `list_forges`:
-
-| Tool | Does | Annotations |
-|---|---|---|
-| `list_toolsets` | every toolset, whether it is on, when it was added, and its tools | read-only, not open-world |
-| `enable_toolset` | switches a set on and saves it as part of the new default | not destructive, idempotent, not open-world |
-| `disable_toolset` | switches a set off and saves that | not destructive, idempotent, not open-world |
-| `reset_toolsets` | deletes the saved set and goes back to the bare default | not destructive, idempotent, not open-world |
-
-- **A model enables a set when a task needs it**, without asking first: a request about pull
-  requests on a server holding only the bare default is answered by `list_toolsets`, then
-  `enable_toolset("pull_requests")`, then the pull-request tools. No restart, no configuration
-  change.
-- **It tells the user.** `enable_toolset`'s reply carries a `note` the model is asked to relay,
-  as the write-mode notes are: which set came on, the tools it brought, and that it is now part
-  of the default for this server on this machine, with `reset_toolsets` as the way back
-  ("Toolset pull_requests (8 tools) is now on, and saved as part of the default for the Forgejo
-  server on this machine. reset_toolsets goes back to account and repositories."). The
-  instructions say the same, so the user is never surprised by a listing that has grown.
-- **No approval prompt, honestly annotated.** `enable_toolset` changes saved state, so it is not
-  marked read-only: that would be untrue, and a client trusting it would be misled about other
-  tools too. Whether a client asks before running it is the client's policy; in Claude Code an
-  allow rule for `enable_toolset` makes it run without asking.
-- **The listing changes, and the client is told.** The server declares
-  `capabilities.tools.listChanged` and sends `notifications/tools/list_changed` after every
-  change, so a client re-lists rather than waiting out the five-minute cache. Support varies by
-  client; Claude Code is the one to verify first. A client that ignores the notification still
-  learns what changed from the reply, and the router is the authority either way: a tool
-  switched off refuses a call even from a client still holding it, and one switched on accepts
-  a call by name.
-- **The saved set only grows unless something shrinks it.** Over months it drifts toward
-  everything, and so does its cost. `list_toolsets` shows when each set was added so the drift
-  is visible, and `reset_toolsets` is the remedy.
-- **Switching a set on grants nothing.** Its write tools still need a write token and write
-  mode for the forge they act on, exactly as before.
-
-#### What stays as it is
-
-- **Upgrading loses nothing.** The deprecated single-forge mode (no forges file, `FORGEJO_*`
-  variables) keeps listing every tool and saves no set. The lean start belongs to the forges
-  model, which a user opts into by writing a forges file.
-- **Annotations stay per tool.** Toolsets trim the list; they do not merge tools. Merging was
-  considered and set aside: `readOnlyHint` and `destructiveHint` describe a whole tool, so a
-  merged `issue(action: …)` would have to declare its most destructive action, and clients that
-  auto-approve reads would stop doing so; and a schema cannot say which parameters belong to
-  which action. The few clean merges (`get_commit_statuses` with `get_combined_status`, the two
-  write-mode switches) save about 1 KB.
-- **Descriptions are kept whole.** A set's tools come back with the same descriptions as when
-  everything is listed. Long ones such as `migrate_repo`'s and `list_workflow_runs`' record live
-  findings a caller needs at the moment of the call, so they are not trimmed to make the listing
-  smaller.
-- **Toolsets are per server, not per forge.** The listing is what the client sees, and one
-  server drives all its platform's forges through the same tools.
-
-#### Against GitHub's server
-
-GitHub's MCP server starts from a fixed `default` (`context`, `repos`, `issues`,
-`pull_requests`, `users`), takes `all` and additions such as `default,stargazers`, and offers
-include and exclude lists for single tools and a read-only switch. It had dynamic toolsets
-(`enable_toolset`, `list_available_toolsets`, `get_toolset_tools`) and removed them in v1.1.0,
-May 2026 (pull request #2512): they were local-only, never offered by its remote server, and
-carried a parallel registration path. Neither reason decides it here: this server is local and
-stdio-only, and has one registration path. Saving the set across restarts goes further than
-GitHub ever did, which is a reason to build it carefully, and to test it against Claude Code
-before anything else.
+Toolsets shipped ahead of forges, in single-instance mode (see
+[Unreleased — toolsets](#unreleased--toolsets)). Under forges they stay per server, so per
+platform, since the listing is what the client sees and one server drives all its platform's
+forges through the same tools; the saved switches move from `toolsets-<host>` to
+`toolsets-forgejo` and `toolsets-gitea`, and `FORGEJO_TOOLSETS` becomes `FORGE_TOOLSETS`.
 
 ### Tokens
 
@@ -1687,7 +1690,7 @@ forges ship; a 0.x minor bump allows it, as long as the CHANGELOG says so first.
 | `FORGEJO_MIGRATE_TOKEN` | the source forge's `export_token_env` |
 | `FORGEJO_MIRROR_TOKEN` | the target forge's `mirror_token_env` |
 | `FORGEJO_WRITE_MINUTES`, `FORGEJO_UPLOAD_ROOT`, `FORGEJO_UPLOAD_MAX_MB` | unchanged for now; per-server settings, not per-forge |
-| (every tool, always) | the bare default (`account`, `repositories`, or `FORGE_TOOLSETS`), widened as work needs and saved per server; the deprecated mode keeps every tool |
+| `FORGEJO_TOOLSETS` | `FORGE_TOOLSETS`; saved switches per platform rather than per instance |
 
 ### In the code
 
@@ -1761,8 +1764,6 @@ forges ship; a 0.x minor bump allows it, as long as the CHANGELOG says so first.
     filters the forges silently drop refused instead. *(done)*
 21. **Forges** — named forges in a forges file, one server per platform driving all of that
     platform's forges, a `forge_shop` argument on every tool, write mode per forge,
-    `platform` in place of flavor, credentials bound to the forge that issued them, and
-    toolsets: a lean start (`account`, `repositories`) widened as work needs it, saved per
-    server per machine, and resettable. See [Proposed: forges](#proposed-forges). *(proposed,
+    `platform` in place of flavor, and credentials bound to the forge that issued them. See [Proposed: forges](#proposed-forges). *(proposed,
     on the roadmap only; waiting for self-hosted instances to test against)*
 22. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.

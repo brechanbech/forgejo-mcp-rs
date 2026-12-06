@@ -59,8 +59,9 @@ pub fn json_result<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> 
 
 /// Freshness hint advertised on `tools/list`: five minutes.
 ///
-/// The server registers its tool set once, at construction, and never mutates it, so the list
-/// is constant for the life of the process. But a client may keep the list across a restart:
+/// The list changes when a toolset is switched, and the server then sends
+/// `notifications/tools/list_changed`, so this bounds only how long a client that ignores the
+/// notification shows an old list (calls are gated by toolset either way). A client may keep the list across a restart:
 /// on 27 October 2026, after an upgrade and a reconnect, Claude Code still offered two tools
 /// without their new parameters, under the hour this used to be. Five minutes still spares a
 /// client re-listing on every turn, and bounds how long an upgrade goes unseen.
@@ -72,8 +73,8 @@ pub const TOOL_LIST_TTL_MS: u64 = 5 * 60 * 1000;
 /// rmcp 3.5.1 those would be filled in for a `2026-07-28` peer anyway, but with the most cautious
 /// values (`ttlMs: 0`, private), which would have a client re-list the tools on every turn.
 ///
-/// `cacheScope` is [`CacheScope::Public`]: the tool set depends only on the binary, never on the
-/// caller or its token. Write-mode elevation gates the write tools at *call* time — it never
+/// `cacheScope` is [`CacheScope::Private`]: which toolsets are listed depends on the switches this
+/// user saved on this machine, so one user's list is not another's. Write-mode elevation gates the write tools at *call* time — it never
 /// hides them from the listing — so the list does not vary with elevation state either.
 ///
 /// Each tool's `title` is also copied into `annotations.title`, where clients that predate the
@@ -95,7 +96,7 @@ pub fn tool_list_result(mut tools: Vec<Tool>) -> ListToolsResult {
         next_cursor: None,
         // rmcp (since 3.12) also strips both cache hints for a pre-2026-07-28 peer.
         ttl_ms: Some(TOOL_LIST_TTL_MS),
-        cache_scope: Some(CacheScope::Public),
+        cache_scope: Some(CacheScope::Private),
     }
 }
 
