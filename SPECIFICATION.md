@@ -1384,7 +1384,7 @@ local-only, never offered by its remote server, and carried a parallel registrat
 Neither reason applies here: this server is local and stdio-only, and gates listing and
 calling on the one router.
 
-### Unreleased — release download counts
+### v0.28.1 — release download counts
 
 Asked how many people had downloaded xojo-mcp's tarballs, a model in another session called
 `list_releases`, saw only asset names, concluded that "the MCP tool doesn't return download
@@ -1794,8 +1794,10 @@ forges ship; a 0.x minor bump allows it, as long as the CHANGELOG says so first.
 21. **v0.28.0** — toolsets: a lean start (`account`, `repositories`, 19 tools) widened with
     `enable_toolset` as work needs it, saved per instance, and `FORGEJO_TOOLSETS` for another
     floor. *(done; verified live in Claude Code)*
-22. **Forges** — named forges in a forges file, one server per platform driving all of that
+22. **v0.28.1** — download counts on releases: `downloads`, Forgejo's `archive_downloads`, and
+    each file's count in `get_release`. *(done; verified live on Codeberg)*
+23. **Forges** — named forges in a forges file, one server per platform driving all of that
     platform's forges, a `forge_shop` argument on every tool, write mode per forge,
     `platform` in place of flavor, and credentials bound to the forge that issued them. See [Proposed: forges](#proposed-forges). *(proposed,
     on the roadmap only; waiting for self-hosted instances to test against)*
-23. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.
+24. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.
