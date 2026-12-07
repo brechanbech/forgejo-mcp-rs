@@ -1129,6 +1129,28 @@ impl ForgejoMcp {
         Ok(result)
     }
 
+    /// Replaces the body of an existing issue or pull request discussion comment.
+    #[tool(
+        title = "Edit an issue or pull request comment",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        ),
+        description = "Edit an existing discussion comment on an issue or pull request (owner/repo/comment_id/body; requires write mode). Get the comment ID and current text from list_issue_comments. The Markdown body replaces the entire comment text, so include any text you want to keep. The edited text is public on a public repository. The forge checks whether the write token's account can edit the comment. Answers in list_issue_comments' comment shape."
+    )]
+    async fn edit_issue_comment(
+        &self,
+        Parameters(params): Parameters<tools::EditIssueCommentParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.write_client()?;
+        let mut result = tools::edit_issue_comment(client, params).await?;
+        self.extend_window();
+        result.content.push(ContentBlock::text(self.window_note()));
+        Ok(result)
+    }
+
     /// Edits an issue or a pull request's issue fields in place.
     #[tool(
         title = "Edit an issue",
@@ -1807,7 +1829,8 @@ impl ServerHandler for ForgejoMcp {
              \"write mode is on\" without naming the instance is ambiguous. \
              delete_repo needs a `confirm` argument exactly equal to \"owner/repo\". \
              The other writes need write mode too: create_issue, edit_issue (which also closes \
-             or reopens an issue or pull request), comment_on_issue, upload_issue_attachment, create_branch, \
+             or reopens an issue or pull request), comment_on_issue, edit_issue_comment, \
+             upload_issue_attachment, create_branch, \
              delete_branch, create_pull_request, the review tools (create_, submit_, delete_ and \
              dismiss_pull_request_review, request_pull_request_reviewers), \
              merge_pull_request, and the single-commit file writes create_or_update_file and \
@@ -2000,6 +2023,23 @@ mod tests {
         assert!(v["note"].as_str().unwrap().contains("gitea.com"));
     }
 
+    #[tokio::test]
+    async fn editing_a_discussion_comment_requires_write_mode() {
+        let s = server_at("http://127.0.0.1:9/", true, None);
+        let err = s
+            .edit_issue_comment(rmcp::handler::server::wrapper::Parameters(
+                super::tools::EditIssueCommentParams {
+                    owner: "o".into(),
+                    repo: "r".into(),
+                    comment_id: 71,
+                    body: "replacement".into(),
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("call enable_write_mode first"));
+    }
+
     /// `write_status` must stay local: it is the tool you reach for when the instance is
     /// misbehaving, so it reports the flavor only if already settled rather than detecting one.
     #[tokio::test]
@@ -2170,6 +2210,7 @@ mod tests {
                 "delete_repo",
                 "dismiss_pull_request_review",
                 "edit_issue",
+                "edit_issue_comment",
                 "edit_label",
                 "edit_milestone",
                 "edit_release",

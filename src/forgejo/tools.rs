@@ -3041,6 +3041,33 @@ pub async fn comment_on_issue(
     json_result(&summarize_comment(comment))
 }
 
+/// Parameters for the `edit_issue_comment` tool.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct EditIssueCommentParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Discussion comment ID from `list_issue_comments`.
+    pub comment_id: i64,
+    /// Full replacement comment body (Markdown).
+    pub body: String,
+}
+
+/// Replaces the body of an issue or pull request discussion comment.
+pub async fn edit_issue_comment(
+    forge: &Forge,
+    params: EditIssueCommentParams,
+) -> Result<CallToolResult, McpError> {
+    let body = serde_json::json!({ "body": params.body });
+    let raw = forge
+        .edit_issue_comment(&params.owner, &params.repo, params.comment_id, &body)
+        .await
+        .map_err(to_mcp)?;
+    let comment: RawComment = decode(raw)?;
+    json_result(&summarize_comment(comment))
+}
+
 /// Parameters for the `edit_issue` tool.
 ///
 /// Everything but the issue's address is optional, and only what the caller gives is sent, so
@@ -6481,6 +6508,47 @@ pub async fn rerun_workflow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn editing_a_discussion_comment_patches_its_body_and_returns_the_comment() {
+        use super::review_tests::{body_of, stub, text};
+
+        let body = "Original text.\n\n**Update** — résumé";
+        let url = "https://forge.example/o/r/pulls/3#issuecomment-71";
+        let (forge, server) = stub(vec![(
+            200,
+            serde_json::json!({
+                "id": 71, "user": { "login": "author" }, "body": body,
+                "created_at": "2026-12-07T12:00:00Z", "html_url": url,
+                "assets": [{ "id": 10, "name": "screenshot.png", "size": 20 }],
+            }),
+        )]);
+        let result = edit_issue_comment(
+            &forge,
+            EditIssueCommentParams {
+                owner: "o".into(),
+                repo: "r".into(),
+                comment_id: 71,
+                body: body.into(),
+            },
+        )
+        .await
+        .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].0,
+            "PATCH /api/v1/repos/o/r/issues/comments/71 HTTP/1.1"
+        );
+        assert_eq!(body_of(&requests[0]), serde_json::json!({ "body": body }));
+        assert_eq!(
+            text(&result),
+            serde_json::json!({
+                "id": 71, "user": "author", "body": body, "created_at": "2026-12-07T12:00:00Z",
+                "url": url, "attachments": [{ "id": 10, "name": "screenshot.png", "size": 20 }],
+            })
+        );
+    }
 
     /// Tool parameters addressing item 1 of `o/r`, plus the `extra` fields given.
     fn item_params<T: serde::de::DeserializeOwned>(extra: Value) -> T {

@@ -660,6 +660,22 @@ impl Forge {
             .await
     }
 
+    /// `PATCH /repos/{owner}/{repo}/issues/comments/{id}` — edit a discussion comment.
+    pub async fn edit_issue_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: i64,
+        body: &Value,
+    ) -> Result<Value, ForgeError> {
+        self.rest
+            .patch(
+                &format!("repos/{owner}/{repo}/issues/comments/{comment_id}"),
+                body,
+            )
+            .await
+    }
+
     /// `PATCH /repos/{owner}/{repo}` — edit repository settings. The body is a partial
     /// `EditRepoOption`; only the fields present change.
     pub async fn edit_repo(
