@@ -1414,6 +1414,32 @@ release. The counts were there and could not be found.
   Claude Code still showed the tools' old descriptions while the server answered with the new
   fields, so a changed description may only reach a model in a fresh session.
 
+### v0.29.0 — editing comments, and `file_content` for ChatGPT
+
+The first release built mostly from outside reports and contributions.
+
+- **`edit_issue_comment`** (#2, MilqueAndToast) replaces a discussion comment's Markdown body,
+  in the `issues` toolset, behind write mode like the other writes. Its answer comes from
+  re-reading the comment rather than from the PATCH reply: live on Codeberg and gitea.com,
+  9 December 2026, both forges answered the edit without `assets`, so an edited comment that
+  kept its attachment was reported with none. If the re-read fails, the saved edit is reported
+  from the PATCH reply with a `note`, not as an error a caller might retry. The live tests
+  edited a comment carrying `build.log` on each forge (Markdown and non-ASCII text intact; id
+  and `created_at` unchanged) and restored it.
+- **Breaking: `get_file_contents` answers a text file's body as `file_content`** (#4,
+  madsdyd). ChatGPT, through OpenAI's Secure MCP Tunnel, turns any tool answer whose JSON has a
+  top-level `content` key into `{}`, as reported across several servers in
+  [openai/tunnel-client#91](https://github.com/openai/tunnel-client/issues/91), which OpenAI
+  closed as outside the tunnel's scope with the ChatGPT side unfixed. The key is read only by
+  models, since the server declares no output schema and sends no `structuredContent`, so
+  renaming it costs other clients nothing; no other tool's answer had a top-level `content`.
+- **Windows** (#3, MilqueAndToast): the toolset state-path test built Unix paths, which are not
+  absolute on Windows. CI runs only Linux, so Windows remains reported, not tested here.
+- **Security:** `serde_json` 1.0.157 for RUSTSEC-2026-0649, 0650 and 0659, which turned
+  `cargo deny` red on 8 December. 0650 applies here: a crafted forge response could overflow
+  the stack while being parsed into a `Value`. The two pull requests' runs stayed red on it after
+  main was fixed, because Forgejo tests a pull request's head with that branch's own lockfile.
+
 ## Error handling
 
 `ApiError`s map to MCP errors in `mcp_core::to_mcp`, keyed off `ApiError::is_caller_error`:
@@ -1821,10 +1847,13 @@ forges ship; a 0.x minor bump allows it, as long as the CHANGELOG says so first.
     floor. *(done; verified live in Claude Code)*
 22. **v0.28.1** — download counts on releases: `downloads`, Forgejo's `archive_downloads`, and
     each file's count in `get_release`. *(done; verified live on Codeberg)*
-23. **Forges** — named forges in a forges file, one server per platform driving all of that
+23. **v0.29.0** — `edit_issue_comment` (#2), `get_file_contents` answering `file_content` for
+    ChatGPT (#4), the Windows test fix (#3) and `serde_json` 1.0.157. *(done; comment edits
+    verified live on Codeberg and gitea.com)*
+24. **Forges** — named forges in a forges file, one server per platform driving all of that
     platform's forges, a `forge_shop` argument on every tool, write mode per forge,
     `platform` in place of flavor, credentials bound to the forge that issued them, and
     `whoami`, `version` and `write_status` renamed to `verb_noun`. See
     [Proposed: forges](#proposed-forges). *(proposed,
     on the roadmap only; waiting for self-hosted instances to test against)*
-24. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.
+25. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.

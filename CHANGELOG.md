@@ -8,7 +8,7 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
-## [Unreleased]
+## [0.29.0] — 2026-12-09
 
 ### Changed
 - **Breaking: `get_file_contents` answers a text file's body as `file_content`**, not
