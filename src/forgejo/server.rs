@@ -536,7 +536,7 @@ impl ForgejoMcp {
     #[tool(
         title = "Get file contents",
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "Read a file's contents from a repository (owner/repo/path, optional ref); decodes text, lists directories. Optional start_line/end_line take a 1-indexed inclusive window, clamped to the file; `total_lines` is always reported so you can page through a large file instead of pulling it whole."
+        description = "Read a file's contents from a repository (owner/repo/path, optional ref); decodes text, lists directories. A text file's body is in `file_content`. Optional start_line/end_line take a 1-indexed inclusive window, clamped to the file; `total_lines` is always reported so you can page through a large file instead of pulling it whole."
     )]
     async fn get_file_contents(
         &self,

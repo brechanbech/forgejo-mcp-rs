@@ -1194,7 +1194,9 @@ pub async fn get_file_contents(
                     out.insert("start_line".to_owned(), Value::from(first));
                     out.insert("end_line".to_owned(), Value::from(last));
                 }
-                out.insert("content".to_owned(), Value::String(content));
+                // `file_content`, not `content`: ChatGPT turns any tool answer whose JSON has a
+                // top-level `content` key into `{}` (openai/tunnel-client#91, issue #4).
+                out.insert("file_content".to_owned(), Value::String(content));
             }
             Err(e) => {
                 out.insert("encoding".to_owned(), Value::String("binary".to_owned()));
@@ -6593,6 +6595,33 @@ mod tests {
         assert_eq!(
             requests[1].0,
             "GET /api/v1/repos/o/r/issues/comments/71 HTTP/1.1"
+        );
+    }
+
+    // ChatGPT turns a tool answer whose JSON has a top-level `content` key into `{}`
+    // (openai/tunnel-client#91, issue #4), so a file's text is answered as `file_content`.
+    #[tokio::test]
+    async fn a_text_file_is_answered_as_file_content_not_content() {
+        use super::review_tests::{stub, text};
+
+        let (forge, server) = stub(vec![(
+            200,
+            serde_json::json!({
+                "type": "file", "path": "README.md", "sha": "abc", "size": 12,
+                "encoding": "base64", "content": "bGluZSAxCmxp\nbmUgMgo=",
+            }),
+        )]);
+        let params: FileContentsParams = serde_json::from_value(serde_json::json!({
+            "owner": "o", "repo": "r", "path": "README.md",
+        }))
+        .unwrap();
+        let out = text(&get_file_contents(&forge, params).await.unwrap());
+        assert_eq!(out["file_content"], "line 1\nline 2\n");
+        assert_eq!(out["total_lines"], 2);
+        assert!(out.get("content").is_none(), "{out}");
+        assert_eq!(
+            server.join().unwrap()[0].0,
+            "GET /api/v1/repos/o/r/contents/README.md HTTP/1.1"
         );
     }
 

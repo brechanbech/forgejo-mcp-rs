@@ -143,7 +143,7 @@ token-broker process, which is out of scope.
 | `list_my_repos` | **done** | Repositories owned by the token's user (auto-paginated, slimmed). |
 | `get_repo` | **done** | One repository's details (incl. default branch and size in KiB), slimmed. |
 | `list_branches` | **done** | Branches in `owner/repo` (auto-paginated, slimmed to name/commit/protected). |
-| `get_file_contents` | **done** | Read a file (decodes text) or list a directory (`owner/repo/path`, optional `ref`). |
+| `get_file_contents` | **done** | Read a file (decodes text) or list a directory (`owner/repo/path`, optional `ref`). A text file's body is answered as `file_content` (until 0.29.0, `content`): ChatGPT turns any tool answer whose JSON has a top-level `content` key into `{}` ([openai/tunnel-client#91](https://github.com/openai/tunnel-client/issues/91), #4), and the key is read only by models, since the server declares no output schema. |
 | `list_issues` | **done** | Issues in `owner/repo` (open by default); issues only, and slimmed, since v0.22.0. |
 | `get_issue` | **done** | One issue by number. Slimmed since v0.22.0, like the listing, plus the body. |
 | `list_pull_requests` | **done** | Pull requests in `owner/repo` (open by default); `base`/`head` branch filters since v0.21.0. |

@@ -8,6 +8,26 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
+## [Unreleased]
+
+### Changed
+- **Breaking: `get_file_contents` answers a text file's body as `file_content`**, not
+  `content`. ChatGPT, through OpenAI's Secure MCP Tunnel, turns any tool answer whose JSON has
+  a top-level `content` key into `{}` (openai/tunnel-client#91), so the tool returned nothing
+  there; no other tool's answer has that key. Reported by madsdyd in #4.
+
+### Added
+- `edit_issue_comment` replaces a discussion comment's Markdown body (write mode), answering
+  with the comment read back so its attachments are listed: both forges leave them out of the
+  edit's own reply. Contributed by MilqueAndToast in #2. 80 tools.
+
+### Fixed
+- The toolset state-path test passes on Windows (#3, MilqueAndToast).
+
+### Security
+- `serde_json` 1.0.150 → 1.0.157 in `Cargo.lock`, for RUSTSEC-2026-0649, 0650 and 0659.
+  0650 applies here: a crafted forge response could overflow the stack while being parsed.
+
 ## [0.28.1] — 2026-12-06
 
 ### Added
