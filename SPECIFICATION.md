@@ -196,7 +196,7 @@ Require `FORGEJO_TOKEN_WRITE` + active write mode (see the security model).
 | `create_repo` | **done** | Create a repo for the authenticated user (defaults to private). |
 | `create_issue` | **done** | Create an issue in `owner/repo` (title required, optional body). |
 | `comment_on_issue` | **done** | Comment on an issue/PR (`owner/repo/index/body`). |
-| `edit_issue_comment` | **done** | Replace an issue or PR discussion comment's full Markdown body. Forgejo and Gitea both use `PATCH .../issues/comments/{id}` with `{body}`. Requires write mode, is destructive and idempotent, and returns the same comment shape as `list_issue_comments`. |
+| `edit_issue_comment` | **done** | Replace an issue or PR discussion comment's full Markdown body. Forgejo and Gitea both use `PATCH .../issues/comments/{id}` with `{body}`. Requires write mode, is destructive and idempotent, and returns the same comment shape as `list_issue_comments`. That answer comes from re-reading the comment (`GET .../issues/comments/{id}`), because both forges leave `assets` out of the PATCH reply: live on Codeberg and gitea.com, 9 December 2026, an edited comment kept its attachment but the reply listed none. If the re-read fails, the saved edit is reported from the PATCH reply with a `note`. |
 | `upload_issue_attachment` | **done** | Write-mode. Upload to an issue, PR, or discussion comment. Forgejo and Gitea use the same paths, `POST .../issues/{index}/assets` and `POST .../issues/comments/{id}/assets`. Uses the release upload limits and result shape (`uploaded`, `bytes`, `source`, `asset`). |
 | `delete_repo` | **done** | Delete a repo (guarded by an exact `owner/repo` `confirm`). |
 

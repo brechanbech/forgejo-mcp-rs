@@ -660,6 +660,21 @@ impl Forge {
             .await
     }
 
+    /// `GET /repos/{owner}/{repo}/issues/comments/{id}` — one discussion comment.
+    pub async fn get_issue_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: i64,
+    ) -> Result<Value, ForgeError> {
+        self.rest
+            .get(
+                &format!("repos/{owner}/{repo}/issues/comments/{comment_id}"),
+                &[],
+            )
+            .await
+    }
+
     /// `PATCH /repos/{owner}/{repo}/issues/comments/{id}` — edit a discussion comment.
     pub async fn edit_issue_comment(
         &self,

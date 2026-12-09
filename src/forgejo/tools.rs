@@ -3055,17 +3055,46 @@ pub struct EditIssueCommentParams {
 }
 
 /// Replaces the body of an issue or pull request discussion comment.
+///
+/// The answer comes from reading the comment back, not from the PATCH reply: both forges
+/// leave `assets` out of that reply (live on Codeberg and gitea.com, 9 December 2026), so
+/// answering with it would show an edited comment as having lost its attachments. If the
+/// read-back fails, the edit has still been saved, so the PATCH reply is returned with a
+/// note rather than an error a caller might retry.
 pub async fn edit_issue_comment(
     forge: &Forge,
     params: EditIssueCommentParams,
 ) -> Result<CallToolResult, McpError> {
     let body = serde_json::json!({ "body": params.body });
-    let raw = forge
+    let patched = forge
         .edit_issue_comment(&params.owner, &params.repo, params.comment_id, &body)
         .await
         .map_err(to_mcp)?;
-    let comment: RawComment = decode(raw)?;
-    json_result(&summarize_comment(comment))
+    match forge
+        .get_issue_comment(&params.owner, &params.repo, params.comment_id)
+        .await
+    {
+        Ok(raw) => {
+            let comment: RawComment = decode(raw)?;
+            json_result(&summarize_comment(comment))
+        }
+        Err(read_back) => {
+            let comment: RawComment = decode(patched)?;
+            let mut out = serde_json::to_value(summarize_comment(comment)).map_err(|e| {
+                McpError::internal_error(format!("serializing the comment: {e}"), None)
+            })?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "note".to_owned(),
+                    Value::String(format!(
+                        "the edit was saved, but reading the comment back failed ({read_back}), so its \
+                         attachments are not shown here; list_issue_comments lists them"
+                    )),
+                );
+            }
+            json_result(&out)
+        }
+    }
 }
 
 /// Parameters for the `edit_issue` tool.
@@ -6509,45 +6538,84 @@ pub async fn rerun_workflow(
 mod tests {
     use super::*;
 
+    const EDITED_BODY: &str = "Original text.\n\n**Update** — résumé";
+    const EDITED_URL: &str = "https://forge.example/o/r/pulls/3#issuecomment-71";
+
+    /// Comment 71 as both forges answer the PATCH: edited, but with no `assets` key, even
+    /// when files are attached (live on Codeberg and gitea.com, 9 December 2026).
+    fn patch_reply() -> Value {
+        serde_json::json!({
+            "id": 71, "user": { "login": "author" }, "body": EDITED_BODY,
+            "created_at": "2026-12-07T12:00:00Z", "html_url": EDITED_URL,
+        })
+    }
+
+    fn comment_edit_params() -> EditIssueCommentParams {
+        EditIssueCommentParams {
+            owner: "o".into(),
+            repo: "r".into(),
+            comment_id: 71,
+            body: EDITED_BODY.into(),
+        }
+    }
+
     #[tokio::test]
-    async fn editing_a_discussion_comment_patches_its_body_and_returns_the_comment() {
+    async fn editing_a_discussion_comment_answers_with_the_comment_read_back() {
         use super::review_tests::{body_of, stub, text};
 
-        let body = "Original text.\n\n**Update** — résumé";
-        let url = "https://forge.example/o/r/pulls/3#issuecomment-71";
-        let (forge, server) = stub(vec![(
-            200,
+        let mut read_back = patch_reply();
+        read_back["assets"] =
+            serde_json::json!([{ "id": 10, "name": "screenshot.png", "size": 20 }]);
+        let (forge, server) = stub(vec![(200, patch_reply()), (200, read_back)]);
+        let result = edit_issue_comment(&forge, comment_edit_params())
+            .await
+            .unwrap();
+        // The attachment the PATCH reply left out is reported. Checked before joining the
+        // stub, which would wait forever for a read-back that never came.
+        assert_eq!(
+            text(&result),
             serde_json::json!({
-                "id": 71, "user": { "login": "author" }, "body": body,
-                "created_at": "2026-12-07T12:00:00Z", "html_url": url,
-                "assets": [{ "id": 10, "name": "screenshot.png", "size": 20 }],
-            }),
-        )]);
-        let result = edit_issue_comment(
-            &forge,
-            EditIssueCommentParams {
-                owner: "o".into(),
-                repo: "r".into(),
-                comment_id: 71,
-                body: body.into(),
-            },
-        )
-        .await
-        .unwrap();
+                "id": 71, "user": "author", "body": EDITED_BODY,
+                "created_at": "2026-12-07T12:00:00Z", "url": EDITED_URL,
+                "attachments": [{ "id": 10, "name": "screenshot.png", "size": 20 }],
+            })
+        );
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
         assert_eq!(
             requests[0].0,
             "PATCH /api/v1/repos/o/r/issues/comments/71 HTTP/1.1"
         );
-        assert_eq!(body_of(&requests[0]), serde_json::json!({ "body": body }));
         assert_eq!(
-            text(&result),
-            serde_json::json!({
-                "id": 71, "user": "author", "body": body, "created_at": "2026-12-07T12:00:00Z",
-                "url": url, "attachments": [{ "id": 10, "name": "screenshot.png", "size": 20 }],
-            })
+            body_of(&requests[0]),
+            serde_json::json!({ "body": EDITED_BODY })
         );
+        assert_eq!(
+            requests[1].0,
+            "GET /api/v1/repos/o/r/issues/comments/71 HTTP/1.1"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_back_still_reports_the_saved_edit_with_a_note() {
+        use super::review_tests::{stub, text};
+
+        let (forge, server) = stub(vec![
+            (200, patch_reply()),
+            (404, serde_json::json!({ "message": "gone" })),
+        ]);
+        let result = edit_issue_comment(&forge, comment_edit_params())
+            .await
+            .unwrap();
+        let out = text(&result);
+        assert_eq!(out["id"], 71);
+        assert_eq!(out["body"], EDITED_BODY);
+        assert!(out.get("attachments").is_none());
+        let note = out["note"].as_str().unwrap();
+        assert!(note.contains("the edit was saved"), "{note}");
+        assert!(note.contains("404"), "{note}");
+        assert!(note.contains("list_issue_comments"), "{note}");
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 
     /// Tool parameters addressing item 1 of `o/r`, plus the `extra` fields given.
