@@ -2,8 +2,8 @@ name: ci
 
 # Builds and tests on GitHub's hosted runners, which the mirror gets for free.
 # The canonical CI is .forgejo/workflows/ci.yml on Codeberg; this one repeats
-# formatting, clippy with warnings denied, and the offline test suite on Linux
-# and macOS, plus a build on the declared MSRV. cargo deny stays on Codeberg.
+# formatting, clippy with warnings denied, and the offline test suite on Linux,
+# macOS and Windows, plus a build on the declared MSRV. cargo deny stays on Codeberg.
 #
 # The `if: github.server_url` guard keeps every job GitHub-only. Forgejo reads
 # .forgejo/workflows in preference to this directory, but the guard makes the
@@ -26,10 +26,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
 
     steps:
+      # Windows runners check out with CRLF line endings by default; keep the
+      # files byte-for-byte as committed, so fixtures and rustfmt see LF.
+      - name: Keep LF line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
       - name: Check out
         uses: actions/checkout@v5
 
