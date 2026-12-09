@@ -11,13 +11,13 @@ Forgejo/Gitea REST API.
 > Status: **read-only by default, with opt-in guarded writes (since v0.2).** Read tools across
 > the forge — user, repos, issues, pull requests, search, orgs, notifications, comments,
 > reviews, and Actions (CI) runs — plus guarded writes (`create_repo`, `edit_repo`,
-> `create_branch`, `delete_branch`, `create_issue`, `edit_issue`, `comment_on_issue`, labels and
-> milestones,
+> `create_branch`, `delete_branch`, `create_issue`, `edit_issue`, `comment_on_issue`,
+> `edit_issue_comment`, labels and milestones,
 > `create_pull_request`, the pull-request review cycle, `merge_pull_request`,
 > `create_or_update_file`, `delete_file`, `delete_repo`, `migrate_repo`, push-mirror
 > management, `dispatch_workflow`, `cancel_workflow_run` and `rerun_workflow`) gated behind a separate write token and a deliberate,
 > time-boxed **write mode**. The tools come in **toolsets** listed as a task needs them (since
-> v0.28), starting with 19 of the 79. See [`SPECIFICATION.md`](SPECIFICATION.md) for the full
+> v0.28), starting with 19 of the 80. See [`SPECIFICATION.md`](SPECIFICATION.md) for the full
 > design.
 
 It speaks the Forgejo REST API directly through a small, in-house client (`src/forgejo/client.rs`,
@@ -227,7 +227,7 @@ names the toolset its tools belong to.
 
 ### Toolsets (always listed)
 
-The 79 tools come in nine toolsets, and the server lists only the sets that are on. By default
+The 80 tools come in nine toolsets, and the server lists only the sets that are on. By default
 that is `account` and `repositories`, plus the write-mode and toolset switches: 19 tools, about
 22 KB of listing instead of about 103 KB. When a task needs a tool from a set that is off, the
 model finds it with `list_toolsets`, switches the set on with `enable_toolset` and tells you;
@@ -310,6 +310,7 @@ Switching a set on grants nothing: its write tools still need the write token an
 | `create_issue` | **write** | Create an issue (owner/repo/title), optionally with `body`, `labels` (names) and `milestone` (id). Label names the repository has no label for come back in `labels_not_found` |
 | `edit_issue` | **write** | Edit an issue in place (owner/repo/index): `state` open/closed, `title`, `body`, `assignees`, `milestone`, `due_date`, `labels` (names). Only what is passed changes; works on a pull request's number too, so `state: closed` closes a PR unmerged. Labels not applied come back in `labels_not_found`, or `labels_excluded` when an exclusive scope kept another |
 | `comment_on_issue` | **write** | Comment on an issue/PR (owner/repo/index/body) |
+| `edit_issue_comment` | **write** | Replace a discussion comment's full Markdown body (owner/repo/comment_id/body). Get `comment_id` and the current text from `list_issue_comments`. Answers with the same comment shape. |
 | `upload_issue_attachment` | **write** | Attach a local file to an existing issue/PR (`index`) or discussion comment (`comment_id`). Returns `uploaded`, `bytes`, `source`, and `asset` (including `asset.browser_download_url`). |
 | `download_attachment` | read | Fetch a file attached to an issue/PR (`index`), comment (`comment_id`) or release (`release_id`) by `attachment_id`. Images come back as images, short text as text; anything else is saved under `FORGEJO_DOWNLOAD_ROOT`. See [Downloading attachments](#downloading-attachments) |
 

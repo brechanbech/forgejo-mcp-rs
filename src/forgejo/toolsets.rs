@@ -157,6 +157,7 @@ impl Toolset {
                 "create_issue",
                 "edit_issue",
                 "comment_on_issue",
+                "edit_issue_comment",
                 "upload_issue_attachment",
                 "download_attachment",
                 "list_labels",
