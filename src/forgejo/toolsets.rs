@@ -698,23 +698,31 @@ mod tests {
     #[test]
     fn the_state_file_is_keyed_by_instance_under_the_state_dir() {
         let codeberg = Url::parse("https://codeberg.org").unwrap();
+        let base = std::env::current_dir().unwrap();
+        let state = base.join("state");
+        let home = base.join("home");
+        let suffix = PathBuf::from("forgejo-mcp-rs").join("toolsets-codeberg.org");
         assert_eq!(instance_key(&codeberg), "codeberg.org");
         assert_eq!(
             instance_key(&Url::parse("http://forge.lan:3000/git/").unwrap()),
             "forge.lan_3000_git"
         );
         assert_eq!(
-            state_path(&codeberg, Some("/x/state".into()), Some("/home/u".into())),
-            Some(PathBuf::from(
-                "/x/state/forgejo-mcp-rs/toolsets-codeberg.org"
-            ))
+            state_path(
+                &codeberg,
+                Some(state.clone().into_os_string()),
+                Some(home.clone().into_os_string()),
+            ),
+            Some(state.join(&suffix))
         );
         // A relative XDG_STATE_HOME is ignored, as the XDG spec says.
         assert_eq!(
-            state_path(&codeberg, Some("rel".into()), Some("/home/u".into())),
-            Some(PathBuf::from(
-                "/home/u/.local/state/forgejo-mcp-rs/toolsets-codeberg.org"
-            ))
+            state_path(
+                &codeberg,
+                Some("rel".into()),
+                Some(home.clone().into_os_string())
+            ),
+            Some(home.join(".local").join("state").join(suffix))
         );
         assert_eq!(state_path(&codeberg, None, None), None);
     }
