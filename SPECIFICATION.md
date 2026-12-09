@@ -1434,7 +1434,10 @@ The first release built mostly from outside reports and contributions.
   models, since the server declares no output schema and sends no `structuredContent`, so
   renaming it costs other clients nothing; no other tool's answer had a top-level `content`.
 - **Windows** (#3, MilqueAndToast): the toolset state-path test built Unix paths, which are not
-  absolute on Windows. CI runs only Linux, so Windows remains reported, not tested here.
+  absolute on Windows. CI then ran on Linux (Codeberg) and Linux and macOS (the GitHub
+  mirror), so Windows was reported, not tested here. Since 0.29.0 the GitHub mirror's CI runs
+  formatting, clippy and the test suite on Windows too, with Git's CRLF conversion off so the
+  files are tested as committed.
 - **Security:** `serde_json` 1.0.157 for RUSTSEC-2026-0649, 0650 and 0659, which turned
   `cargo deny` red on 8 December. 0650 applies here: a crafted forge response could overflow
   the stack while being parsed into a `Value`. The two pull requests' runs stayed red on it after

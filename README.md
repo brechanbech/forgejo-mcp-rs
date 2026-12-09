@@ -37,7 +37,8 @@ cargo install --path .  # install to ~/.cargo/bin
 ```
 
 Runs on **macOS**, where it is developed and used daily, and **Linux**, where it builds and
-runs (Glama builds and inspects it on Debian). Windows is untested.
+runs (Glama builds and inspects it on Debian). On **Windows**, CI runs the test suite
+on every push to main.
 
 ## Woodpecker CI
 
