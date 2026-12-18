@@ -842,9 +842,17 @@ finished run. `rerun_workflow` on that run, for the whole run and with a `job_id
 as "no API for rerunning a run / a job", naming v17 and Codeberg's reported version. It
 changed nothing.
 
-Not verified: rerun actually working, which needs a Forgejo 17 instance, and Codeberg has not
-moved to 17 yet. On Gitea there is no account with Actions to test on (gitea.com's free tier
-has no runners), and firing someone else's CI is not an option. Both tools are therefore
+**Rerun verified live on Codeberg on 18 December 2026**, once Codeberg had moved to Forgejo 17
+(`17.0.0-178-4e13368+gitea-1.22.0`), through the installed binary over MCP and in write mode, on
+this repository's finished run 92 (id 9513926). Rerunning the whole run answered
+`rerun_requested: true` with the run at `status: waiting`; both jobs went to attempt 2 and the
+run finished `success`. A second rerun while it was still running was refused with
+`400 workflow is still running`. With a `job_id` (the `deny` job), that job alone went to
+attempt 3 and `check` stayed on attempt 2. Neither job has dependents, so a job rerun carrying
+its dependent jobs along was not exercised.
+
+Not verified: either tool on Gitea. There is no account with Actions to test on (gitea.com's
+free tier has no runners), and firing someone else's CI is not an option. Both are therefore
 unproven on Gitea, as `dispatch_workflow` is, until a self-hosted Gitea with a runner exists.
 
 
@@ -1830,7 +1838,7 @@ forges ship; a 0.x minor bump allows it, as long as the CHANGELOG says so first.
 14. **v0.21.0** — `cancel_workflow_run` and `rerun_workflow`, Gitea detection by the
     compatibility marker alone, a run listing that is always paged, releases that name
     their assets rather than carrying them, and pull requests filtered by branch and slimmed.
-    *(done; cancel verified live on Codeberg, rerun awaits Forgejo 17)*
+    *(done; cancel and rerun verified live on Codeberg, rerun on Forgejo 17)*
 15. **v0.22.0** — issues slimmed like pull requests, and `list_issues` limited to issues.
     *(done)*
 16. **v0.22.1** — every tool titled and annotated: read-only, destructive, idempotent and
