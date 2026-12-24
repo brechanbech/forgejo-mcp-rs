@@ -8,6 +8,17 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
+## [0.29.1] — 2026-12-24
+
+### Added
+- `edit_pull_request` edits a pull request in place (write mode): `title`, `body`, target
+  `base` branch, `state` (open/closed) and `allow_maintainer_edit`, sending only what is
+  given. Labels, assignees, milestone and due date stay with `edit_issue`. Contributed by
+  MilqueAndToast in #5. 81 tools.
+- `create_pull_request` takes `allow_maintainer_edit`, applied with a follow-up PATCH once the
+  pull request is open; if that fails, the error names the pull request that was opened.
+- `get_pull_request`'s shape includes `allow_maintainer_edit` when the forge reports it.
+
 ## [0.29.0] — 2026-12-09
 
 ### Changed

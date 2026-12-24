@@ -1853,7 +1853,9 @@ impl ServerHandler for ForgejoMcp {
              The other writes need write mode too: create_issue, edit_issue (which also closes \
              or reopens an issue or pull request), comment_on_issue, edit_issue_comment, \
              upload_issue_attachment, create_branch, \
-             delete_branch, create_pull_request, the review tools (create_, submit_, delete_ and \
+             delete_branch, create_pull_request, edit_pull_request (which retargets a pull \
+             request's base branch and sets allow_maintainer_edit; labels, assignees and \
+             milestone stay with edit_issue), the review tools (create_, submit_, delete_ and \
              dismiss_pull_request_review, request_pull_request_reviewers), \
              merge_pull_request, and the single-commit file writes create_or_update_file and \
              delete_file. Both file writes take the file's current sha from get_file_contents \

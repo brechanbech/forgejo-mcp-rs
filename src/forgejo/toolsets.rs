@@ -40,7 +40,7 @@ pub enum Toolset {
     Branches,
     // Issues, comments, attachments, labels and milestones.
     Issues,
-    // Pull requests, their files and diffs, reviews, and merging.
+    // Pull requests, their files and diffs, reviews, editing and merging.
     PullRequests,
     // Actions (CI): workflow runs, jobs and logs; dispatch, cancel, rerun.
     Actions,
@@ -102,7 +102,9 @@ impl Toolset {
                 "issues and their comments, labels and milestones, and attachments \
                  (download_attachment also fetches release assets)"
             }
-            Self::PullRequests => "pull requests, their files and diffs, reviews, and merging",
+            Self::PullRequests => {
+                "pull requests, their files and diffs, reviews, editing and merging"
+            }
             Self::Actions => {
                 "Actions (CI): workflow runs, jobs and logs; dispatch, cancel and rerun"
             }
