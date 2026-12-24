@@ -644,6 +644,20 @@ impl Forge {
             .await
     }
 
+    /// `PATCH /repos/{owner}/{repo}/pulls/{index}` — edit a pull request in place.
+    /// The body is a partial `EditPullRequestOption`; only the fields present change.
+    pub async fn edit_pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        index: i64,
+        body: &Value,
+    ) -> Result<Value, ForgeError> {
+        self.rest
+            .patch(&format!("repos/{owner}/{repo}/pulls/{index}"), body)
+            .await
+    }
+
     /// `POST /repos/{owner}/{repo}/issues/{index}/comments` — comment on an issue or PR.
     pub async fn comment_on_issue(
         &self,

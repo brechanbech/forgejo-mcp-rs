@@ -1653,6 +1653,9 @@ struct PullDetail {
     review_comments: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diff_url: Option<String>,
+    /// Whether repository maintainers may push commits to the pull request's head branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_maintainer_edit: Option<bool>,
 }
 
 /// Reads a non-empty string at a JSON pointer.
@@ -1724,6 +1727,7 @@ fn pull_detail(pr: &Value) -> PullDetail {
         comments: pr.get("comments").and_then(Value::as_i64),
         review_comments: pr.get("review_comments").and_then(Value::as_i64),
         diff_url: text_at(pr, "/diff_url"),
+        allow_maintainer_edit: pr.get("allow_maintainer_edit").and_then(Value::as_bool),
     }
 }
 
@@ -2995,6 +2999,11 @@ pub struct CreatePullRequestParams {
     /// Pull-request body (Markdown). Optional.
     #[serde(default)]
     pub body: Option<String>,
+    /// Whether repository maintainers may push commits to the pull request's head branch.
+    /// Optional; when given, applied with a follow-up `PATCH` after the pull request is opened
+    /// for compatibility with Forgejo 15 and 17.
+    #[serde(default)]
+    pub allow_maintainer_edit: Option<bool>,
 }
 
 /// Opens a pull request in `owner/repo` from `head` into `base`.
@@ -3009,8 +3018,111 @@ pub async fn create_pull_request(
     if let Some(text) = params.body {
         body.insert("body".to_owned(), Value::String(text));
     }
-    let pull = forge
+    let mut pull = forge
         .create_pull_request(&params.owner, &params.repo, &Value::Object(body))
+        .await
+        .map_err(to_mcp)?;
+    if let Some(allow) = params.allow_maintainer_edit {
+        let number = pull.get("number").and_then(Value::as_i64).unwrap_or(0);
+        let patch = serde_json::json!({ "allow_maintainer_edit": allow });
+        pull = forge
+            .edit_pull_request(&params.owner, &params.repo, number, &patch)
+            .await
+            .map_err(|err| {
+                McpError::internal_error(
+                    format!(
+                        "pull request #{number} was created, but setting allow_maintainer_edit \
+                         failed: {err}. Set it with edit_pull_request rather than opening the \
+                         pull request again."
+                    ),
+                    None,
+                )
+            })?;
+    }
+    json_result(&pull_detail(&pull))
+}
+
+/// Parameters for the `edit_pull_request` tool.
+///
+/// Everything but the pull request's address is optional, and only what the caller gives is
+/// sent. For labels, assignees, milestone or due date, use `edit_issue` (which shares pull
+/// request numbers).
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct EditPullRequestParams {
+    /// Repository owner.
+    pub owner: String,
+    /// Repository name.
+    pub repo: String,
+    /// Pull request number within the repository.
+    pub index: i64,
+    /// New title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// New body (Markdown). Replaces the existing body wholesale.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// New target branch to merge into (e.g. `main`).
+    #[serde(default)]
+    pub base: Option<String>,
+    /// `open` or `closed`.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Whether repository maintainers may push commits to the pull request's head branch.
+    #[serde(default)]
+    pub allow_maintainer_edit: Option<bool>,
+}
+
+/// Builds the `EditPullRequestOption` body: only the fields the caller gave.
+fn edit_pull_request_body(
+    params: &EditPullRequestParams,
+) -> Result<serde_json::Map<String, Value>, McpError> {
+    let mut body = serde_json::Map::new();
+    if let Some(title) = &params.title {
+        body.insert("title".to_owned(), Value::String(title.clone()));
+    }
+    if let Some(text) = &params.body {
+        body.insert("body".to_owned(), Value::String(text.clone()));
+    }
+    if let Some(base) = &params.base {
+        body.insert("base".to_owned(), Value::String(base.clone()));
+    }
+    if let Some(state) = &params.state {
+        if !matches!(state.as_str(), "open" | "closed") {
+            return Err(McpError::invalid_params(
+                format!("state must be `open` or `closed`, not {state:?}"),
+                None,
+            ));
+        }
+        body.insert("state".to_owned(), Value::String(state.clone()));
+    }
+    if let Some(allow) = params.allow_maintainer_edit {
+        body.insert("allow_maintainer_edit".to_owned(), Value::Bool(allow));
+    }
+    Ok(body)
+}
+
+/// Edits a pull request in place: title, body, target `base` branch, `state` (`open`/`closed`),
+/// or `allow_maintainer_edit`.
+pub async fn edit_pull_request(
+    forge: &Forge,
+    params: EditPullRequestParams,
+) -> Result<CallToolResult, McpError> {
+    let body = edit_pull_request_body(&params)?;
+    if body.is_empty() {
+        return Err(McpError::invalid_params(
+            "nothing to change: pass at least one of title, body, base, state or \
+             allow_maintainer_edit"
+                .to_owned(),
+            None,
+        ));
+    }
+    let pull = forge
+        .edit_pull_request(
+            &params.owner,
+            &params.repo,
+            params.index,
+            &Value::Object(body),
+        )
         .await
         .map_err(to_mcp)?;
     json_result(&pull_detail(&pull))
@@ -6645,6 +6757,157 @@ mod tests {
         assert!(note.contains("404"), "{note}");
         assert!(note.contains("list_issue_comments"), "{note}");
         assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    fn pull_reply(number: i64, allow_maintainer_edit: bool) -> Value {
+        serde_json::json!({
+            "number": number,
+            "title": "Fix widget",
+            "state": "open",
+            "merged": false,
+            "draft": false,
+            "mergeable": true,
+            "allow_maintainer_edit": allow_maintainer_edit,
+            "base": { "ref": "main", "repo": { "full_name": "o/r" } },
+            "head": {
+                "ref": "feat/widget",
+                "sha": "deadbeef",
+                "repo": { "full_name": "fork/r" }
+            },
+            "user": { "login": "contributor" },
+            "body": "Details",
+            "html_url": format!("https://example.test/o/r/pulls/{number}"),
+        })
+    }
+
+    #[tokio::test]
+    async fn create_pull_request_without_maintainer_edit_makes_one_post() {
+        use super::review_tests::{body_of, stub, text};
+
+        let (forge, server) = stub(vec![(201, pull_reply(7, false))]);
+        let params: CreatePullRequestParams = serde_json::from_value(serde_json::json!({
+            "owner": "o", "repo": "r",
+            "title": "Fix widget", "head": "fork:feat/widget", "base": "main",
+            "body": "Details",
+        }))
+        .unwrap();
+        let out = text(&create_pull_request(&forge, params).await.unwrap());
+        assert_eq!(out["number"], 7);
+        assert_eq!(out["allow_maintainer_edit"], false);
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "POST /api/v1/repos/o/r/pulls HTTP/1.1");
+        assert_eq!(
+            body_of(&requests[0]),
+            serde_json::json!({
+                "title": "Fix widget",
+                "head": "fork:feat/widget",
+                "base": "main",
+                "body": "Details",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn create_pull_request_applies_allow_maintainer_edit_with_follow_up_patch() {
+        use super::review_tests::{body_of, stub, text};
+
+        let (forge, server) = stub(vec![
+            (201, pull_reply(7, false)),
+            (200, pull_reply(7, true)),
+        ]);
+        let params: CreatePullRequestParams = serde_json::from_value(serde_json::json!({
+            "owner": "o", "repo": "r",
+            "title": "Fix widget", "head": "fork:feat/widget", "base": "main",
+            "allow_maintainer_edit": true,
+        }))
+        .unwrap();
+        let out = text(&create_pull_request(&forge, params).await.unwrap());
+        assert_eq!(out["number"], 7);
+        assert_eq!(out["allow_maintainer_edit"], true);
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, "POST /api/v1/repos/o/r/pulls HTTP/1.1");
+        assert!(body_of(&requests[0]).get("allow_maintainer_edit").is_none());
+        assert_eq!(requests[1].0, "PATCH /api/v1/repos/o/r/pulls/7 HTTP/1.1");
+        assert_eq!(
+            body_of(&requests[1]),
+            serde_json::json!({ "allow_maintainer_edit": true })
+        );
+    }
+
+    #[tokio::test]
+    async fn create_pull_request_names_created_pr_when_maintainer_edit_patch_fails() {
+        use super::review_tests::stub;
+
+        let (forge, server) = stub(vec![
+            (201, pull_reply(7, false)),
+            (403, serde_json::json!({ "message": "forbidden" })),
+        ]);
+        let params: CreatePullRequestParams = serde_json::from_value(serde_json::json!({
+            "owner": "o", "repo": "r",
+            "title": "Fix widget", "head": "fork:feat/widget", "base": "main",
+            "allow_maintainer_edit": true,
+        }))
+        .unwrap();
+        let err = create_pull_request(&forge, params).await.unwrap_err();
+        assert!(err.message.contains("#7"), "{}", err.message);
+        assert!(err.message.contains("edit_pull_request"), "{}", err.message);
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn edit_pull_request_sends_only_the_given_fields() {
+        use super::review_tests::{body_of, stub, text};
+
+        let (forge, server) = stub(vec![(200, pull_reply(7, true))]);
+        let params: EditPullRequestParams = serde_json::from_value(serde_json::json!({
+            "owner": "o", "repo": "r", "index": 7,
+            "allow_maintainer_edit": true,
+        }))
+        .unwrap();
+        let out = text(&edit_pull_request(&forge, params).await.unwrap());
+        assert_eq!(out["number"], 7);
+        assert_eq!(out["allow_maintainer_edit"], true);
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "PATCH /api/v1/repos/o/r/pulls/7 HTTP/1.1");
+        assert_eq!(
+            body_of(&requests[0]),
+            serde_json::json!({ "allow_maintainer_edit": true })
+        );
+    }
+
+    #[test]
+    fn edit_pull_request_validates_fields() {
+        let empty: EditPullRequestParams = item_params(serde_json::json!({}));
+        assert!(edit_pull_request_body(&empty).unwrap().is_empty());
+
+        let bad_state: EditPullRequestParams =
+            item_params(serde_json::json!({ "state": "merged" }));
+        let err = edit_pull_request_body(&bad_state).unwrap_err();
+        assert!(err.message.contains("open"), "{}", err.message);
+
+        let full: EditPullRequestParams = item_params(serde_json::json!({
+            "title": "New",
+            "body": "Body",
+            "base": "release",
+            "state": "closed",
+            "allow_maintainer_edit": false,
+        }));
+        assert_eq!(
+            Value::Object(edit_pull_request_body(&full).unwrap()),
+            serde_json::json!({
+                "title": "New",
+                "body": "Body",
+                "base": "release",
+                "state": "closed",
+                "allow_maintainer_edit": false,
+            })
+        );
     }
 
     /// Tool parameters addressing item 1 of `o/r`, plus the `extra` fields given.
