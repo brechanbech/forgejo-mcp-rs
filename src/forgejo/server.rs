@@ -1094,7 +1094,7 @@ impl ForgejoMcp {
             idempotent_hint = false,
             open_world_hint = true
         ),
-        description = "Open a pull request in a repository (owner/repo/title/head/base, optional body; requires write mode). Answers with the new pull request in get_pull_request's shape; its `number` addresses it from then on."
+        description = "Open a pull request in a repository (owner/repo/title/head/base, optional body and allow_maintainer_edit; requires write mode). When allow_maintainer_edit is set, a follow-up PATCH applies it after the pull request is opened. Answers with the new pull request in get_pull_request's shape; its `number` addresses it from then on."
     )]
     async fn create_pull_request(
         &self,
@@ -1102,6 +1102,28 @@ impl ForgejoMcp {
     ) -> Result<CallToolResult, McpError> {
         let client = self.write_client()?;
         let mut result = tools::create_pull_request(client, params).await?;
+        self.extend_window();
+        result.content.push(ContentBlock::text(self.window_note()));
+        Ok(result)
+    }
+
+    /// Edits a pull request in place.
+    #[tool(
+        title = "Edit a pull request",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        ),
+        description = "Edit a pull request in place (owner/repo/index; requires write mode): change its title, body, target base branch, state (open/closed) or allow_maintainer_edit (whether maintainers may push to the head branch). Only the fields you pass change; title and body replace what was there. For labels, assignees, milestone or due_date, use edit_issue. Answers with the pull request in get_pull_request's shape."
+    )]
+    async fn edit_pull_request(
+        &self,
+        Parameters(params): Parameters<tools::EditPullRequestParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.write_client()?;
+        let mut result = tools::edit_pull_request(client, params).await?;
         self.extend_window();
         result.content.push(ContentBlock::text(self.window_note()));
         Ok(result)
@@ -2213,6 +2235,7 @@ mod tests {
                 "edit_issue_comment",
                 "edit_label",
                 "edit_milestone",
+                "edit_pull_request",
                 "edit_release",
                 "edit_repo",
                 "merge_pull_request",

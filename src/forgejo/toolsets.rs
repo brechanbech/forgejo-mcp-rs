@@ -178,6 +178,7 @@ impl Toolset {
                 "get_pull_request_review",
                 "list_pull_request_review_comments",
                 "create_pull_request",
+                "edit_pull_request",
                 "create_pull_request_review",
                 "submit_pull_request_review",
                 "delete_pull_request_review",

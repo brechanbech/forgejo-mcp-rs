@@ -13,11 +13,11 @@ Forgejo/Gitea REST API.
 > reviews, and Actions (CI) runs — plus guarded writes (`create_repo`, `edit_repo`,
 > `create_branch`, `delete_branch`, `create_issue`, `edit_issue`, `comment_on_issue`,
 > `edit_issue_comment`, labels and milestones,
-> `create_pull_request`, the pull-request review cycle, `merge_pull_request`,
+> `create_pull_request`, `edit_pull_request`, the pull-request review cycle, `merge_pull_request`,
 > `create_or_update_file`, `delete_file`, `delete_repo`, `migrate_repo`, push-mirror
 > management, `dispatch_workflow`, `cancel_workflow_run` and `rerun_workflow`) gated behind a separate write token and a deliberate,
 > time-boxed **write mode**. The tools come in **toolsets** listed as a task needs them (since
-> v0.28), starting with 19 of the 80. See [`SPECIFICATION.md`](SPECIFICATION.md) for the full
+> v0.28), starting with 19 of the 81. See [`SPECIFICATION.md`](SPECIFICATION.md) for the full
 > design.
 
 It speaks the Forgejo REST API directly through a small, in-house client (`src/forgejo/client.rs`,
@@ -228,7 +228,7 @@ names the toolset its tools belong to.
 
 ### Toolsets (always listed)
 
-The 80 tools come in nine toolsets, and the server lists only the sets that are on. By default
+The 81 tools come in nine toolsets, and the server lists only the sets that are on. By default
 that is `account` and `repositories`, plus the write-mode and toolset switches: 19 tools, about
 22 KB of listing instead of about 103 KB. When a task needs a tool from a set that is off, the
 model finds it with `list_toolsets`, switches the set on with `enable_toolset` and tells you;
@@ -346,7 +346,8 @@ filters by label name and milestone title.
 | `list_pull_request_reviews` | read | Reviews on a PR — approve/request-changes/comment verdicts + summary bodies (inline comments as a count). Outstanding review requests appear as `REQUEST_REVIEW`, a team's with its `team` |
 | `get_pull_request_review` | read | One review by `review_id`, in the same shape |
 | `list_pull_request_review_comments` | read | A review's inline comments: `path`, `new_line` or `old_line`, `body`, the `diff_hunk` around it, and `resolved_by` once resolved |
-| `create_pull_request` | **write** | Open a PR (owner/repo/title/head/base, optional body) |
+| `create_pull_request` | **write** | Open a PR (owner/repo/title/head/base, optional `body` and `allow_maintainer_edit`). When `allow_maintainer_edit` is set, a follow-up `PATCH` applies it after the PR is opened |
+| `edit_pull_request` | **write** | Edit a PR in place (owner/repo/index): `title`, `body`, target `base` branch, `state` (`open`/`closed`), or `allow_maintainer_edit`. Only what is passed changes; for labels, assignees, milestone or `due_date`, use `edit_issue` |
 | `create_pull_request_review` | **write** | Review a PR (owner/repo/index/verdict): `approve`, `request_changes` or `comment` to submit at once, or `pending` for a draft only you can see. A summary `body`, optional `commit_id`, and inline `comments`, each `{path, body, new_line \| old_line}` |
 | `submit_pull_request_review` | **write** | Give a pending review its verdict (`review_id`, `verdict`, `body`); its inline comments are published with it |
 | `delete_pull_request_review` | **write** | Delete a review and its inline comments — a pending draft, or your own review |
