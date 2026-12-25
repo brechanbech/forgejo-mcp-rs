@@ -20,6 +20,12 @@ pub use crate::mcp_core::ApiError as ForgeError;
 /// prefix — the two APIs are the same surface except where [`Flavor`] says otherwise.
 const API_PREFIX: &str = "api/v1/";
 
+/// Forgejo's own API, beside the Gitea-compatible one: its version endpoint, relative to the
+/// instance root. Forgejo answers it with `{"version": …}`; Gitea has no `api/forgejo` and
+/// answers 404 (gitea.com, 25 December 2026). That makes it the test for an instance whose
+/// version string does not say which forge it is.
+const FORGEJO_VERSION_PATH: &str = "api/forgejo/v1/version";
+
 /// Which of the two compatible forges we're talking to.
 ///
 /// Forgejo began as a Gitea fork and the REST surface is still almost entirely shared: of the
@@ -49,18 +55,23 @@ impl Flavor {
         }
     }
 
-    /// Classifies an instance from the `version` string `GET /version` returns.
+    /// Classifies an instance from the `version` string `GET /version` returns, as far as
+    /// that string can say.
     ///
-    /// One signal: Forgejo advertises its Gitea API compatibility in its own version string —
-    /// Codeberg reports `16.0.0-dev-785-465b60ef+gitea-1.22.0`, and older releases
+    /// One signal: Forgejo usually advertises its Gitea API compatibility in its own version
+    /// string — Codeberg reports `16.0.0-dev-785-465b60ef+gitea-1.22.0`, and older releases
     /// `7.0.4+0-gitea-1.22.0`. Gitea never names itself in its version
     /// (`29.0.0+dev-160-g55186ca39b`), so the `gitea-` marker means Forgejo, counter-intuitive
-    /// as that reads. Anything without it is Gitea.
+    /// as that reads.
     ///
-    /// The major version is no signal any more. Until v0.20.6 a major of 2 or more also meant
+    /// The marker proves Forgejo; its absence proves nothing. A Forgejo built without it
+    /// reports a bare version: FreeBSD's `www/forgejo` package answered `17.0.4`, live on
+    /// 25 December 2026, and was taken for Gitea until v0.29.1. So a `Gitea` answer here is
+    /// only "no marker", and [`Forge::flavor`] settles it by asking for Forgejo's own API.
+    ///
+    /// The major version is no signal either. Until v0.20.6 a major of 2 or more also meant
     /// Forgejo, because Gitea was still on 1.x; gitea.com then started reporting 29.0.0 and was
-    /// taken for Forgejo. A Forgejo that dropped the marker would now be taken for Gitea —
-    /// `FORGEJO_FLAVOR` exists for that.
+    /// taken for Forgejo.
     #[must_use]
     pub fn classify(version: &str) -> Self {
         if version.to_ascii_lowercase().contains("gitea-") {
@@ -152,13 +163,17 @@ impl Forge {
             .or_else(|| self.detected_flavor.get().copied())
     }
 
-    /// The instance flavor: the pinned value, the cached detection, or a fresh
-    /// `GET /version`.
+    /// The instance flavor: the pinned value, the cached detection, or a fresh detection.
     ///
-    /// Never fails: an unreachable or unparseable instance falls back to
-    /// [`Flavor::Forgejo`], this server's historical assumption, and is *not* cached — so a
-    /// later call retries the detection rather than living with a guess made during an
-    /// outage.
+    /// Detection is `GET /version` and, only when that version string lacks Forgejo's
+    /// `gitea-` marker, one more request to [`FORGEJO_VERSION_PATH`]: Forgejo serves it
+    /// whatever its version string looks like, and Gitea answers 404.
+    ///
+    /// Never fails, and caches only what it has established. An unreachable or unparseable
+    /// `GET /version` falls back to [`Flavor::Forgejo`], this server's historical assumption;
+    /// a second request that neither succeeds nor 404s falls back to [`Flavor::Gitea`], what
+    /// the version string alone suggests. Neither guess is cached, so a later call retries
+    /// rather than living with one made during an outage.
     pub async fn flavor(&self) -> Flavor {
         if let Some(flavor) = self.forced_flavor {
             return flavor;
@@ -169,16 +184,34 @@ impl Forge {
         let Ok(value) = self.server_version().await else {
             return Flavor::Forgejo;
         };
-        let Some(flavor) = value
-            .get("version")
-            .and_then(Value::as_str)
-            .map(Flavor::classify)
-        else {
+        let Some(version) = value.get("version").and_then(Value::as_str) else {
             return Flavor::Forgejo;
+        };
+        let flavor = match Flavor::classify(version) {
+            Flavor::Forgejo => Flavor::Forgejo,
+            Flavor::Gitea => match self.has_forgejo_api().await {
+                Some(true) => Flavor::Forgejo,
+                Some(false) => Flavor::Gitea,
+                None => return Flavor::Gitea,
+            },
         };
         let _ = self.detected_flavor.set(flavor);
         tracing::debug!(target: "forgejo_mcp.flavor", flavor = flavor.as_str(), "detected instance flavor");
         flavor
+    }
+
+    /// Whether the instance serves Forgejo's own API: `Some(true)` when
+    /// [`FORGEJO_VERSION_PATH`] answers with a version, `Some(false)` on a 404, and `None`
+    /// when the request settles nothing (transport failure, another status, or a 2xx that is
+    /// not the expected JSON, as a proxy's catch-all page would be).
+    async fn has_forgejo_api(&self) -> Option<bool> {
+        match self.rest.get_web_bytes(FORGEJO_VERSION_PATH, 4096).await {
+            Ok(Download::Complete { bytes, .. }) => serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("version").and_then(Value::as_str).map(|_| true)),
+            Err(ForgeError::Status { code, .. }) if code.as_u16() == 404 => Some(false),
+            Ok(Download::TooLarge { .. }) | Err(_) => None,
+        }
     }
 
     // --- read endpoints ---
@@ -1935,13 +1968,14 @@ mod tests {
     }
 
     #[test]
-    fn without_the_marker_the_major_version_decides_nothing() {
+    fn without_the_marker_the_version_string_decides_nothing() {
         // Gitea left the 1.x line (gitea.com reports 29.0.0), so a high major is no longer
         // Forgejo: only the marker is.
         assert_eq!(Flavor::classify("29.0.0"), Flavor::Gitea);
         assert_eq!(Flavor::classify("16.0.0"), Flavor::Gitea);
         assert_eq!(Flavor::classify("1.22.3"), Flavor::Gitea);
-        // Unparseable: treated as Gitea, which FORGEJO_FLAVOR exists to override.
+        // Unparseable: no marker either. `Forge::flavor` asks Forgejo's own API before it
+        // settles on Gitea for any of these.
         assert_eq!(Flavor::classify(""), Flavor::Gitea);
     }
 

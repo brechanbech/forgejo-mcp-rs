@@ -6759,6 +6759,77 @@ mod tests {
         assert_eq!(server.join().unwrap().len(), 2);
     }
 
+    #[tokio::test]
+    async fn a_forgejo_without_the_version_marker_is_found_by_its_own_api() {
+        use super::review_tests::stub;
+
+        // FreeBSD's www/forgejo package, live on 25 December 2026: a bare version, and
+        // Forgejo's own API answering beside the Gitea-compatible one.
+        let (forge, server) = stub(vec![
+            (200, serde_json::json!({ "version": "17.0.4" })),
+            (200, serde_json::json!({ "version": "17.0.4" })),
+        ]);
+        assert_eq!(forge.flavor().await, Flavor::Forgejo);
+        // Cached: a second ask makes no request (the stub has no third reply to give).
+        assert_eq!(forge.flavor().await, Flavor::Forgejo);
+        assert_eq!(forge.flavor_if_known(), Some(Flavor::Forgejo));
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, "GET /api/v1/version HTTP/1.1");
+        assert_eq!(requests[1].0, "GET /api/forgejo/v1/version HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn a_gitea_is_settled_by_the_404_from_forgejos_api() {
+        use super::review_tests::stub;
+
+        let (forge, server) = stub(vec![
+            (
+                200,
+                serde_json::json!({ "version": "29.0.0+dev-661-gf2968818eb" }),
+            ),
+            (404, Value::Null),
+        ]);
+        assert_eq!(forge.flavor().await, Flavor::Gitea);
+        assert_eq!(forge.flavor().await, Flavor::Gitea);
+        assert_eq!(forge.flavor_if_known(), Some(Flavor::Gitea));
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_version_marker_alone_settles_forgejo_in_one_request() {
+        use super::review_tests::stub;
+
+        let (forge, server) = stub(vec![(
+            200,
+            serde_json::json!({ "version": "17.0.0-179-813be22+gitea-1.22.0" }),
+        )]);
+        assert_eq!(forge.flavor().await, Flavor::Forgejo);
+        assert_eq!(forge.flavor_if_known(), Some(Flavor::Forgejo));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_inconclusive_answer_from_forgejos_api_is_a_guess_and_not_cached() {
+        use super::review_tests::stub;
+
+        // Neither a version nor a 404: a failing proxy, say. Then a 2xx that is not the
+        // endpoint's JSON, as a catch-all page would be.
+        for inconclusive in [
+            (502, serde_json::json!({ "message": "bad gateway" })),
+            (200, serde_json::json!({ "ok": true })),
+        ] {
+            let (forge, server) = stub(vec![
+                (200, serde_json::json!({ "version": "17.0.4" })),
+                inconclusive,
+            ]);
+            assert_eq!(forge.flavor().await, Flavor::Gitea);
+            assert_eq!(forge.flavor_if_known(), None);
+            assert_eq!(server.join().unwrap().len(), 2);
+        }
+    }
+
     fn pull_reply(number: i64, allow_maintainer_edit: bool) -> Value {
         serde_json::json!({
             "number": number,

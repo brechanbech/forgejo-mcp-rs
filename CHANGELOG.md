@@ -8,6 +8,14 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
+## [Unreleased]
+
+### Fixed
+- A Forgejo whose version string lacks the `gitea-` marker was taken for Gitea: FreeBSD's
+  `www/forgejo` package reports a bare `17.0.4`. Detection now asks such an instance for
+  Forgejo's own API (`/api/forgejo/v1/version`), which Gitea answers with a 404. The Actions
+  tools, the pull-request list filters and `merge_pull_request` depend on the flavor.
+
 ## [0.29.1] — 2026-12-24
 
 ### Added

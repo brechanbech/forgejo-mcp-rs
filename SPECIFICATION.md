@@ -449,6 +449,15 @@ the major version decided: Gitea was still on 1.x, Forgejo renumbered to 7 and b
 Forgejo. *(Corrected in v0.21.0: gitea.com now reports `29.0.0`, so the major version is no
 signal and only the marker counts — see [v0.21.0](#v0210--cancel-and-rerun-and-listings-that-answer-what-was-asked).)*
 The live strings are pinned as constants in the client's unit tests.
+*(Corrected again after v0.29.1: the marker proves Forgejo, but its absence does not prove
+Gitea. FreeBSD's `www/forgejo` package reports a bare `17.0.4`, and a self-hosted instance
+built from it was taken for Gitea, live on 25 December 2026. When the marker is missing the
+client now asks for Forgejo's own API, `GET /api/forgejo/v1/version`: Forgejo answers it
+with a version whatever its version string looks like (Codeberg and the FreeBSD build both
+did), and Gitea answers 404 (gitea.com did). That costs one extra request, once, and only
+on instances without the marker. A reply that is neither a version nor a 404 settles
+nothing: the call falls back to Gitea, what the version string suggests, and does not cache
+it.)*
 
 Detection is lazy rather than done at startup for two reasons: `from_env` is synchronous and does
 no network, and an instance that is briefly down should not prevent the server from starting.

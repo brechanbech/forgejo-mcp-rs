@@ -93,9 +93,10 @@ diffs, PR files, branches, file contents, search, orgs, notifications, push mirr
 migration are identical in path, method, and response shape on both, so they need no special
 handling and get none.
 
-The flavor is detected once, lazily, from the instance's `GET /version` — and only the Actions
-tools ever ask. Set `FORGEJO_FLAVOR` to `forgejo` or `gitea` to pin it if the detection ever
-guesses wrong on your instance.
+The flavor is detected once, lazily: from the instance's `GET /version`, and when that version
+string does not carry Forgejo's `gitea-` marker, from whether the instance serves Forgejo's
+own API (`/api/forgejo/v1/version`, which Gitea answers with a 404). Set `FORGEJO_FLAVOR` to
+`forgejo` or `gitea` to pin it if the detection ever guesses wrong on your instance.
 
 > The detection reads oddly on purpose: **Forgejo names Gitea in its own version string**
 > (Codeberg reports `16.0.0-dev-785-465b60ef+gitea-1.22.0`) to advertise API compatibility,
@@ -502,7 +503,8 @@ a release asset can be any link. Forgejo's external release links are reported, 
 
 ## Forgejo vs Gitea
 
-The server talks to both from one binary, detecting the flavor from `GET /version`. Of the ~25
+The server talks to both from one binary, detecting the flavor from `GET /version` and, for a
+Forgejo whose version string does not say so, from Forgejo's own API. Of the ~25
 endpoints it calls, the two forges agree on all but Actions — but where they disagree, they
 disagree completely, so this is the reference for what gets translated and what does not.
 
