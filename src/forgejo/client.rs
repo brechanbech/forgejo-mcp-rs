@@ -66,7 +66,7 @@ impl Flavor {
     ///
     /// The marker proves Forgejo; its absence proves nothing. A Forgejo built without it
     /// reports a bare version: FreeBSD's `www/forgejo` package answered `17.0.4`, live on
-    /// 25 December 2026, and was taken for Gitea until v0.29.1. So a `Gitea` answer here is
+    /// 25 December 2026, and was taken for Gitea through v0.29.1. So a `Gitea` answer here is
     /// only "no marker", and [`Forge::flavor`] settles it by asking for Forgejo's own API.
     ///
     /// The major version is no signal either. Until v0.20.6 a major of 2 or more also meant

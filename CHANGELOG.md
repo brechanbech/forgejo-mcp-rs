@@ -8,7 +8,7 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
-## [Unreleased]
+## [0.29.2] — 2026-12-25
 
 ### Fixed
 - A Forgejo whose version string lacks the `gitea-` marker was taken for Gitea: FreeBSD's

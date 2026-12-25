@@ -449,7 +449,7 @@ the major version decided: Gitea was still on 1.x, Forgejo renumbered to 7 and b
 Forgejo. *(Corrected in v0.21.0: gitea.com now reports `29.0.0`, so the major version is no
 signal and only the marker counts — see [v0.21.0](#v0210--cancel-and-rerun-and-listings-that-answer-what-was-asked).)*
 The live strings are pinned as constants in the client's unit tests.
-*(Corrected again after v0.29.1: the marker proves Forgejo, but its absence does not prove
+*(Corrected again in v0.29.2: the marker proves Forgejo, but its absence does not prove
 Gitea. FreeBSD's `www/forgejo` package reports a bare `17.0.4`, and a self-hosted instance
 built from it was taken for Gitea, live on 25 December 2026. When the marker is missing the
 client now asks for Forgejo's own API, `GET /api/forgejo/v1/version`: Forgejo answers it
@@ -1487,6 +1487,28 @@ its target branch, and whether maintainers may push to its head branch.
   from a fork, where it matters, is covered only by the contributor's test on Forgejo 15; and
   the failing follow-up PATCH has run only against the stub server.
 
+### v0.29.2 — a Forgejo that does not say so
+
+One fix, found the first time the server met a Forgejo that was not Codeberg.
+
+- **The flavor of a Forgejo without the `gitea-` marker.** Detection had one signal, the
+  marker Forgejo puts in its version string, and read its absence as Gitea. FreeBSD's
+  `www/forgejo` package builds Forgejo without it: a self-hosted 17.0.4 answered
+  `GET /version` with a bare `17.0.4` and was reported as `gitea`. When the marker is missing,
+  `Forge::flavor` now asks for Forgejo's own API, `GET /api/forgejo/v1/version`, which sits
+  beside the Gitea-compatible `/api/v1`: Forgejo answers it with a version, Gitea with a 404.
+  Instances that carry the marker are settled as before, in one request; the others cost one
+  more, once. An answer that is neither a version nor a 404 settles nothing, so the call falls
+  back to Gitea, what the version string suggests, and caches nothing.
+- **What depended on it.** The Actions tools, but also the pull-request list filters and
+  `merge_pull_request`'s request body, each of which spells its request per flavor.
+- **Live, 25 December 2026**, with no `FORGEJO_FLAVOR` set: the self-hosted Forgejo 17.0.4
+  (FreeBSD package) and Codeberg (17.0.0, with the marker) both detect as `forgejo`, gitea.com
+  (29.0.0+dev) as `gitea`, and `list_workflow_runs` reads a run on the self-hosted instance.
+  With the flavor pinned to `forgejo` beforehand, `list_workflow_runs`, `list_workflow_jobs`
+  and `get_job_log` had read that same run, executed by a Forgejo Runner 13.3.0 in a FreeBSD
+  jail: the first Actions calls against a forge other than Codeberg.
+
 ## Error handling
 
 `ApiError`s map to MCP errors in `mcp_core::to_mcp`, keyed off `ApiError::is_caller_error`:
@@ -1899,10 +1921,13 @@ forges ship; a 0.x minor bump allows it, as long as the CHANGELOG says so first.
     verified live on Codeberg and gitea.com)*
 24. **v0.29.1** — `edit_pull_request` and `allow_maintainer_edit` on `create_pull_request`
     (#5). *(done; verified live on Codeberg and gitea.com)*
-25. **Forges** — named forges in a forges file, one server per platform driving all of that
+25. **v0.29.2** — flavor detection for a Forgejo whose version string lacks the `gitea-`
+    marker, by asking for Forgejo's own API. *(done; verified live on a self-hosted Forgejo,
+    Codeberg and gitea.com)*
+26. **Forges** — named forges in a forges file, one server per platform driving all of that
     platform's forges, a `forge_shop` argument on every tool, write mode per forge,
     `platform` in place of flavor, credentials bound to the forge that issued them, and
     `whoami`, `version` and `write_status` renamed to `verb_noun`. See
     [Proposed: forges](#proposed-forges). *(proposed,
     on the roadmap only; waiting for self-hosted instances to test against)*
-26. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.
+27. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.
