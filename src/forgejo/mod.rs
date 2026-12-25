@@ -4,6 +4,7 @@
 //! REST client and [`tools`] the tool implementations. [`serve`] wires it to the stdio transport.
 
 pub(crate) mod client;
+pub(crate) mod forges;
 pub(crate) mod server;
 pub(crate) mod tools;
 pub(crate) mod toolsets;

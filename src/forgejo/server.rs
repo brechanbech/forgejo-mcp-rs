@@ -4,7 +4,7 @@
 //! method is a thin wrapper that delegates to a function in [`crate::forgejo::tools`], keeping this
 //! file a readable index of the server's surface.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::mcp_core::{Elevation, TokenEnv, json_result, resolve_tokens, tool_list_result};
 use anyhow::Context as _;
@@ -20,7 +20,8 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_handler,
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::client::{Flavor, Forge};
+use super::client::{ForgeClient, Platform};
+use super::forges::{self, ForgeDecl};
 use super::tools;
 use super::toolsets::{self, Toolset, ToolsetState};
 
@@ -37,26 +38,410 @@ const DEFAULT_UPLOAD_MAX_MB: u64 = 100;
 /// The file is held in memory before it is written, so this bounds that too.
 const DEFAULT_DOWNLOAD_MAX_MB: u64 = 100;
 
+/// A tool's arguments, plus the forge they are for.
+///
+/// Every tool that reaches a forge takes `forge_shop`; the tool's own arguments sit beside it.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct OnForge<T> {
+    /// The forge to act on, by its name in the forges file (see `list_forges`). May be left
+    /// out when this server drives a single forge; required when it drives several.
+    #[serde(default)]
+    pub forge_shop: Option<String>,
+    /// The tool's own arguments.
+    #[serde(flatten)]
+    pub args: T,
+}
+
+/// The arguments of a tool that takes nothing but the forge.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct ForgeOnly {
+    /// The forge to act on, by its name in the forges file (see `list_forges`). May be left
+    /// out when this server drives a single forge; required when it drives several.
+    #[serde(default)]
+    pub forge_shop: Option<String>,
+}
+
+/// One forge this server drives: its clients and its own write-mode gate.
+pub(crate) struct Shop {
+    /// The forge's name in the forges file; `None` for the single unnamed forge of the
+    /// `FORGEJO_*` configuration.
+    name: Option<String>,
+    /// Read-only client (always present).
+    read: Arc<ForgeClient>,
+    /// Write client plus the time-boxed write-mode gate, this forge's alone.
+    elevation: Elevation<ForgeClient>,
+    /// The platform the forges file declares, checked against the forge on first use.
+    declared: Option<Platform>,
+    /// The outcome of that check, once the forge has answered it.
+    checked: OnceLock<Result<(), String>>,
+}
+
+impl Shop {
+    /// How replies name this forge: `Codeberg (https://codeberg.org/)`, or the URL alone for
+    /// the unnamed one.
+    fn label(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{name} ({})", self.read.base_url()),
+            None => self.read.base_url(),
+        }
+    }
+
+    /// Checks, once, that the forge runs the platform the forges file says it does.
+    ///
+    /// The file's `platform` picks the endpoints, so a forge declared `gitea` that answers as
+    /// Forgejo is refused outright rather than sent the other platform's requests. An answer
+    /// that settles nothing (the forge is unreachable, say) is not remembered: the call goes
+    /// ahead on the declared platform and the check runs again next time.
+    async fn verify(&self) -> Result<(), McpError> {
+        let Some(declared) = self.declared else {
+            return Ok(());
+        };
+        let verdict = match self.checked.get() {
+            Some(verdict) => verdict.clone(),
+            None => match self.read.probe_platform().await {
+                None => return Ok(()),
+                Some(found) => {
+                    let verdict = if found == declared {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "{} is declared as platform `{}` in the forges file but answers as \
+                             {}. No call was made on it. Correct its `platform`, which also \
+                             decides which server entry drives it.",
+                            self.label(),
+                            declared.as_str(),
+                            found.as_str()
+                        ))
+                    };
+                    let _ = self.checked.set(verdict.clone());
+                    verdict
+                }
+            },
+        };
+        verdict.map_err(|why| McpError::invalid_params(why, None))
+    }
+
+    /// The write client, while write mode is active for this forge.
+    async fn write(&self) -> Result<&ForgeClient, McpError> {
+        let Some(name) = &self.name else {
+            return self.elevation.client();
+        };
+        if !self.elevation.is_configured() {
+            return Err(self.not_configured_error());
+        }
+        if self.elevation.minutes_remaining() == 0 {
+            return Err(McpError::invalid_params(
+                format!(
+                    "write mode is not active for {} — call enable_write_mode with forge_shop \
+                     `{name}` first (and tell the user)",
+                    self.label()
+                ),
+                None,
+            ));
+        }
+        let client = self.elevation.client()?;
+        self.verify().await?;
+        Ok(client)
+    }
+
+    /// The refusal when this forge has no write token.
+    fn not_configured_error(&self) -> McpError {
+        if self.name.is_none() {
+            return self.elevation.not_configured_error();
+        }
+        McpError::invalid_params(
+            format!(
+                "read-only: no write token is configured for {}. Name the variable that holds \
+                 it as write_token_env in the forges file, and set that variable for this server.",
+                self.label()
+            ),
+            None,
+        )
+    }
+
+    /// Slides the auto-revert window forward after a successful write.
+    fn extend_window(&self) {
+        self.elevation.extend();
+    }
+
+    /// A short note about the current window, appended to write results.
+    fn window_note(&self) -> String {
+        if self.name.is_none() {
+            return self.elevation.window_note();
+        }
+        match self.elevation.minutes_remaining() {
+            0 => format!("write mode inactive for {}", self.label()),
+            left => format!(
+                "write mode active for {} — about {left} min remaining (auto-reverts)",
+                self.label()
+            ),
+        }
+    }
+
+    /// Where write mode stands for this forge. Local: the forge is not contacted.
+    fn write_status(&self) -> serde_json::Value {
+        let remaining = self.elevation.minutes_remaining();
+        serde_json::json!({
+            "forge": self.name,
+            "instance": self.read.base_url(),
+            // The non-blocking accessor: `null` means "not detected yet", which only the
+            // unnamed forge can be, since a forges file declares the platform.
+            "platform": self.read.flavor_if_known().map(Platform::as_str),
+            "write_token_configured": self.elevation.is_configured(),
+            "write_mode_active": remaining > 0,
+            "minutes_remaining": remaining,
+            "default_window_minutes": self.elevation.default_minutes(),
+            "max_window_minutes": self.elevation.max_minutes(),
+        })
+    }
+}
+
+/// A forge from the forges file as another forge's counterpart: the source of a migration or
+/// the target of a push mirror. Any forge in the file can be one, whatever its platform.
+struct Counterpart {
+    name: String,
+    url: Url,
+    software: forges::Software,
+    /// Read token another forge uses to migrate a repository out of this one.
+    export_token: Option<Zeroizing<String>>,
+    /// Write token another forge uses to push-mirror into this one.
+    mirror_token: Option<Zeroizing<String>>,
+}
+
+/// Every forge this server knows: the ones it drives, and the counterparts it can name.
+pub(crate) struct Forges {
+    /// The forges this server drives, in name order. Never empty.
+    shops: Vec<Shop>,
+    /// Every forge in the file. Empty without a forges file.
+    counterparts: Vec<Counterpart>,
+    /// `FORGE_PLATFORM`; `None` when running from the `FORGEJO_*` variables.
+    platform: Option<Platform>,
+}
+
+impl Forges {
+    /// The single unnamed forge of the `FORGEJO_*` configuration.
+    fn unnamed(read: ForgeClient, write: Option<ForgeClient>, minutes: u64) -> Self {
+        Self {
+            shops: vec![Shop {
+                name: None,
+                read: Arc::new(read),
+                elevation: Elevation::new(
+                    write.map(Arc::new),
+                    minutes,
+                    MAX_WRITE_MINUTES,
+                    "FORGEJO_TOKEN_WRITE",
+                ),
+                declared: None,
+                checked: OnceLock::new(),
+            }],
+            counterparts: Vec::new(),
+            platform: None,
+        }
+    }
+
+    /// The forges of `platform` among `decls`, with their tokens read through `var`.
+    ///
+    /// # Errors
+    /// Fails if no forge in the file has this platform, or if a forge to drive lacks a read
+    /// token, or has the same token in both slots.
+    fn named(
+        decls: &[ForgeDecl],
+        platform: Platform,
+        minutes: u64,
+        var: &dyn Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let token = |env: Option<&String>| env.and_then(|e| var(e)).filter(|t| !t.is_empty());
+        let mut shops = Vec::new();
+        for decl in decls
+            .iter()
+            .filter(|d| d.software.drivable() == Some(platform))
+        {
+            let name = &decl.name;
+            let Some(read_env) = &decl.read_token_env else {
+                anyhow::bail!(
+                    "forge `{name}`: a read token is required; name the variable that holds it \
+                     as read_token_env"
+                );
+            };
+            let Some(read) = token(Some(read_env)) else {
+                anyhow::bail!(
+                    "forge `{name}`: a read token is required, and {read_env} is not set for \
+                     this server. A write token alone is refused."
+                );
+            };
+            let write = token(decl.write_token_env.as_ref());
+            if write.as_deref() == Some(read.as_str()) {
+                anyhow::bail!(
+                    "forge `{name}`: the read and write tokens must be different tokens; put a \
+                     separate read-only token in {read_env}"
+                );
+            }
+            let client = |tok: &str| {
+                ForgeClient::new(&decl.url, tok)
+                    .map(|c| c.with_forced_flavor(Some(platform)))
+                    .map_err(|e| anyhow::anyhow!("forge `{name}`: building a client: {e}"))
+            };
+            shops.push(Shop {
+                name: Some(name.clone()),
+                read: Arc::new(client(&read)?),
+                elevation: Elevation::new(
+                    write.as_deref().map(client).transpose()?.map(Arc::new),
+                    minutes,
+                    MAX_WRITE_MINUTES,
+                    "FORGEJO_TOKEN_WRITE",
+                ),
+                declared: Some(platform),
+                checked: OnceLock::new(),
+            });
+        }
+        if shops.is_empty() {
+            anyhow::bail!(
+                "the forges file has no forge with platform `{}` for this server to drive",
+                platform.as_str()
+            );
+        }
+        let counterparts = decls
+            .iter()
+            .map(|decl| Counterpart {
+                name: decl.name.clone(),
+                url: decl.url.clone(),
+                software: decl.software,
+                export_token: token(decl.export_token_env.as_ref()).map(Zeroizing::new),
+                mirror_token: token(decl.mirror_token_env.as_ref()).map(Zeroizing::new),
+            })
+            .collect();
+        Ok(Self {
+            shops,
+            counterparts,
+            platform: Some(platform),
+        })
+    }
+
+    /// The names of the forges this server drives, for a refusal to list.
+    fn names(&self) -> String {
+        self.shops
+            .iter()
+            .filter_map(|s| s.name.as_deref())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The forge a call is for.
+    ///
+    /// With one forge, `forge_shop` may be left out. With several it is required on every
+    /// call, reads included, so that nothing lands on a forge by default.
+    fn shop(&self, forge_shop: Option<&str>) -> Result<&Shop, McpError> {
+        let wanted = forge_shop.map(str::trim).filter(|n| !n.is_empty());
+        let refuse = |msg: String| Err(McpError::invalid_params(msg, None));
+        match (wanted, self.platform) {
+            (None, _) if self.shops.len() == 1 => Ok(&self.shops[0]),
+            (None, _) => refuse(format!(
+                "this server drives several forges ({}); name one in forge_shop",
+                self.names()
+            )),
+            (Some(name), None) => refuse(format!(
+                "forge_shop `{name}` cannot be used: this server runs from FORGEJO_URL as a \
+                 single unnamed forge, with no forges file. Leave forge_shop out."
+            )),
+            (Some(name), Some(platform)) => self
+                .shops
+                .iter()
+                .find(|s| {
+                    s.name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                })
+                .map_or_else(
+                    || {
+                        let elsewhere = self
+                            .counterparts
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(name));
+                        refuse(if elsewhere {
+                            format!(
+                                "forge `{name}` is in the forges file but is not a {} forge, so \
+                                 this server does not drive it. This server drives: {}.",
+                                platform.as_str(),
+                                self.names()
+                            )
+                        } else {
+                            format!(
+                                "no forge named `{name}`. This server drives: {}.",
+                                self.names()
+                            )
+                        })
+                    },
+                    Ok,
+                ),
+        }
+    }
+
+    /// A forge named as the other end of a migration or a push mirror, checked against the
+    /// address the credential would be sent to.
+    ///
+    /// `role` names the argument (`source_shop`, `target_shop`) and `address` the URL argument
+    /// beside it, for the refusals.
+    fn counterpart(
+        &self,
+        name: &str,
+        role: &str,
+        address_arg: &str,
+        address: &str,
+    ) -> Result<&Counterpart, McpError> {
+        let refuse = |msg: String| Err(McpError::invalid_params(msg, None));
+        if self.platform.is_none() {
+            return refuse(format!(
+                "{role} needs a forges file, and this server runs from FORGEJO_URL without one"
+            ));
+        }
+        let Some(found) = self
+            .counterparts
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name.trim()))
+        else {
+            let known: Vec<_> = self.counterparts.iter().map(|c| c.name.as_str()).collect();
+            return refuse(format!(
+                "no forge named `{name}` in the forges file. It has: {}.",
+                known.join(", ")
+            ));
+        };
+        let on_its_host = Url::parse(address).is_ok_and(|url| forges::same_host(&url, &found.url));
+        if !on_its_host {
+            return refuse(format!(
+                "{address_arg} is not on {}'s host ({}), so its credential is not sent there. \
+                 Name the forge the address belongs to, or correct the address.",
+                found.name, found.url
+            ));
+        }
+        Ok(found)
+    }
+
+    /// What toolset replies call this server's reach: the instance, or its forges.
+    fn scope(&self) -> String {
+        match self.platform {
+            None => self.shops[0].read.base_url(),
+            Some(platform) => format!("the {} forges ({})", platform.as_str(), self.names()),
+        }
+    }
+}
+
 /// The Forgejo / Codeberg MCP server.
 ///
-/// Clone is cheap (clients sit behind `Arc`s, the elevation state behind a shared `Mutex` inside
-/// the `Arc<Elevation>`), as rmcp may clone the handler — so all clones see the same write-mode
+/// Clone is cheap (the forges sit behind an `Arc`, each forge's elevation state behind a
+/// `Mutex` inside it), as rmcp may clone the handler — so all clones see the same write-mode
 /// state.
 #[derive(Clone)]
 pub struct ForgejoMcp {
     tool_router: ToolRouter<Self>,
-    /// Read-only client (always present).
-    forgejo: Arc<Forge>,
-    /// Write client plus the time-boxed write-mode gate (shared across handler clones).
-    elevation: Arc<Elevation<Forge>>,
+    /// The forges this server drives and the counterparts it can name.
+    forges: Arc<Forges>,
     /// Optional credential for push-mirror targets (e.g. a GitHub PAT), from
-    /// `FORGEJO_MIRROR_TOKEN`. Behind `Arc` so handler clones share one copy; zeroized on drop.
-    /// Sent only as the `remote_password` when adding a push mirror — never returned or logged.
+    /// `FORGEJO_MIRROR_TOKEN`. Only without a forges file; with one, the target forge's mirror
+    /// token is used. Sent only as the `remote_password` when adding a push mirror.
     mirror_token: Option<Arc<Zeroizing<String>>>,
     /// Optional credential for the *source* instance of a migration, from
-    /// `FORGEJO_MIGRATE_TOKEN`. Deliberately separate from `mirror_token`: that one authenticates
-    /// to a push target, this one to a repo being read from, and they are usually different hosts
-    /// — sharing one variable would send a credential to a host it was never issued for.
+    /// `FORGEJO_MIGRATE_TOKEN`. Only without a forges file; with one, the source forge's export
+    /// token is used. Deliberately separate from `mirror_token`: they go to different hosts.
     migrate_token: Option<Arc<Zeroizing<String>>>,
     /// Bounds on release-asset uploads, from `FORGEJO_UPLOAD_ROOT` and `FORGEJO_UPLOAD_MAX_MB`.
     /// Uploading is the only local-disk read this server performs, so it stays off until a root
@@ -66,8 +451,8 @@ pub struct ForgejoMcp {
     /// `FORGEJO_DOWNLOAD_MAX_MB`. The only local-disk write this server performs, so it stays off
     /// until a root is configured; inline downloads need no root.
     download: Arc<tools::DownloadPolicy>,
-    /// Which toolsets are listed and callable, from `FORGEJO_TOOLSETS` and the saved switches.
-    /// Shared by every handler clone, so a switch made through one holds for all.
+    /// Which toolsets are listed and callable, from `FORGE_TOOLSETS` (or `FORGEJO_TOOLSETS`)
+    /// and the saved switches. Shared by every handler clone.
     toolsets: Arc<ToolsetState>,
 }
 
@@ -77,17 +462,146 @@ impl std::fmt::Debug for ForgejoMcp {
     }
 }
 
+/// Reads an environment variable, with empty counting as unset.
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
 impl ForgejoMcp {
-    /// Builds the server from the environment: `FORGEJO_URL` (default `https://codeberg.org`),
-    /// an optional `FORGEJO_FLAVOR` (`forgejo` / `gitea` / `auto`, the default),
-    /// a read token in `FORGEJO_TOKEN_READ_ONLY` (or `FORGEJO_TOKEN`) — required, read-only
-    /// scopes are enough — and optionally `FORGEJO_TOKEN_WRITE` (enables the write tools) and
-    /// `FORGEJO_WRITE_MINUTES` (default write-mode window, clamped to `1..=60`).
+    /// Builds the server from the environment.
+    ///
+    /// With `FORGE_PLATFORM` (`forgejo` or `gitea`) it drives every forge of that platform in
+    /// the forges file (`FORGES_FILE`, default `~/.config/forgejo-mcp-rs/forges.toml`), each
+    /// with the tokens its entry names.
+    ///
+    /// Without it, it runs as before, as one unnamed forge: `FORGEJO_URL` (default
+    /// `https://codeberg.org`), an optional `FORGEJO_FLAVOR`, a read token in
+    /// `FORGEJO_TOKEN_READ_ONLY` (or `FORGEJO_TOKEN`) and optionally `FORGEJO_TOKEN_WRITE`.
+    ///
+    /// Either way `FORGEJO_WRITE_MINUTES` sets the default write-mode window, clamped to
+    /// `1..=60`.
     ///
     /// # Errors
-    /// Fails if no read token is set, `FORGEJO_URL` is malformed, or a client can't be
-    /// constructed.
+    /// Fails if a read token is missing, a URL or the forges file is malformed, or a client
+    /// can't be constructed.
     pub fn from_env() -> anyhow::Result<Self> {
+        // `Elevation::new` clamps the default window to `1..=MAX_WRITE_MINUTES`.
+        let minutes = env_var("FORGEJO_WRITE_MINUTES")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_WRITE_MINUTES);
+        let xdg_state = std::env::var_os("XDG_STATE_HOME");
+        let home = std::env::var_os("HOME");
+
+        let (forges, toolsets_var, toolsets_path) = if let Some(raw) = env_var("FORGE_PLATFORM") {
+            let platform = forges::parse_platform(&raw).map_err(|bad| {
+                anyhow::anyhow!("FORGE_PLATFORM is \"{bad}\" — expected `forgejo` or `gitea`")
+            })?;
+            let path = forges::file_path(
+                std::env::var_os("FORGES_FILE"),
+                std::env::var_os("XDG_CONFIG_HOME"),
+                home.clone(),
+            )
+            .context("FORGE_PLATFORM is set but no forges file can be located: set FORGES_FILE")?;
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading the forges file {}", path.display()))?;
+            let decls = forges::parse(&text)
+                .with_context(|| format!("in the forges file {}", path.display()))?;
+            let forges = Forges::named(&decls, platform, minutes, &env_var)
+                .with_context(|| format!("from the forges file {}", path.display()))?;
+            for ignored in [
+                "FORGEJO_URL",
+                "FORGEJO_FLAVOR",
+                "FORGEJO_TOKEN_READ_ONLY",
+                "FORGEJO_TOKEN",
+                "FORGEJO_TOKEN_WRITE",
+                "FORGEJO_MIGRATE_TOKEN",
+                "FORGEJO_MIRROR_TOKEN",
+                "FORGEJO_TOOLSETS",
+            ] {
+                if env_var(ignored).is_some() {
+                    tracing::warn!(
+                        target: "forgejo_mcp.startup",
+                        "{ignored} is set but ignored: FORGE_PLATFORM makes this server read the forges file"
+                    );
+                }
+            }
+            tracing::info!(
+                target: "forgejo_mcp.startup",
+                platform = platform.as_str(),
+                forges = %forges.names(),
+                file = %path.display(),
+            );
+            let state = toolsets::state_path_for(platform.as_str(), xdg_state, home);
+            (forges, "FORGE_TOOLSETS", state)
+        } else {
+            let (forges, url) = Self::unnamed_from_env(minutes)?;
+            tracing::warn!(
+                target: "forgejo_mcp.startup",
+                "running from the FORGEJO_* variables as a single unnamed forge. This \
+                 configuration is deprecated: set FORGE_PLATFORM and list the forges in a forges file."
+            );
+            let state = toolsets::state_path(&url, xdg_state, home);
+            (forges, "FORGEJO_TOOLSETS", state)
+        };
+        let named = forges.platform.is_some();
+
+        // Without a forges file, the credentials for other hosts come from two variables that
+        // are not bound to any host. With one, each belongs to the forge that issued it.
+        let other_host_token = |name: &str| {
+            env_var(name)
+                .filter(|_| !named)
+                .map(|t| Arc::new(Zeroizing::new(t)))
+        };
+        let mirror_token = other_host_token("FORGEJO_MIRROR_TOKEN");
+        let migrate_token = other_host_token("FORGEJO_MIGRATE_TOKEN");
+
+        // Release-asset uploads read the local disk and publish what they read, so the capability
+        // is opt-in: without a root, `upload_release_asset` refuses. Deliberately not defaulted to
+        // the working directory — an MCP server's cwd is whatever its client launched it from.
+        let megabytes = |name: &str, default: u64| {
+            env_var(name)
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|mb| *mb > 0)
+                .unwrap_or(default)
+                .saturating_mul(1024 * 1024)
+        };
+        let upload = tools::UploadPolicy {
+            root: env_var("FORGEJO_UPLOAD_ROOT").map(std::path::PathBuf::from),
+            max_bytes: megabytes("FORGEJO_UPLOAD_MAX_MB", DEFAULT_UPLOAD_MAX_MB),
+        };
+        // Saving downloads writes the local disk, so it is opt-in exactly as uploading is.
+        let download = tools::DownloadPolicy {
+            root: env_var("FORGEJO_DOWNLOAD_ROOT").map(std::path::PathBuf::from),
+            max_bytes: megabytes("FORGEJO_DOWNLOAD_MAX_MB", DEFAULT_DOWNLOAD_MAX_MB),
+        };
+
+        // The floor the server lists from, and the saved switches on top. A typo in the
+        // variable stops startup: quietly listing fewer tools than intended would look like a
+        // broken server.
+        let floor = match std::env::var(toolsets_var) {
+            Ok(raw) if !raw.trim().is_empty() => toolsets::parse_floor(&raw)
+                .map_err(|e| anyhow::anyhow!(e.replace("FORGEJO_TOOLSETS", toolsets_var)))?,
+            _ => toolsets::BARE_DEFAULT.into_iter().collect(),
+        };
+        let toolset_state = ToolsetState::load(floor, toolsets_path);
+        tracing::info!(
+            target: "forgejo_mcp.startup",
+            toolsets = ?toolset_state.live().iter().map(|s| s.name()).collect::<Vec<_>>(),
+        );
+
+        Ok(Self {
+            tool_router: Self::tool_router(),
+            forges: Arc::new(forges),
+            mirror_token,
+            migrate_token,
+            upload: Arc::new(upload),
+            download: Arc::new(download),
+            toolsets: Arc::new(toolset_state),
+        })
+    }
+
+    /// The single unnamed forge of the `FORGEJO_*` variables, and its URL.
+    fn unnamed_from_env(minutes: u64) -> anyhow::Result<(Forges, Url)> {
         let url_raw = std::env::var("FORGEJO_URL").unwrap_or_else(|_| DEFAULT_URL.to_owned());
         let url = Url::parse(&url_raw)
             .with_context(|| format!("FORGEJO_URL is not a valid URL: {url_raw}"))?;
@@ -104,112 +618,28 @@ impl ForgejoMcp {
                 kind: "a read-scoped token",
             },
         )?;
-        // Forgejo and Gitea share almost the whole REST surface, so the flavor is normally
-        // detected from `GET /version` on first use and only the Actions calls consult it.
-        // `FORGEJO_FLAVOR` pins it for an instance the heuristic misreads.
-        let forced_flavor = match std::env::var("FORGEJO_FLAVOR") {
-            Ok(raw) => Flavor::parse_override(&raw).map_err(|bad| {
+        // Forgejo and Gitea share almost the whole REST surface, so the platform is normally
+        // detected on first use. `FORGEJO_FLAVOR` pins it for an instance the detection misreads.
+        let forced = match std::env::var("FORGEJO_FLAVOR") {
+            Ok(raw) => Platform::parse_override(&raw).map_err(|bad| {
                 anyhow::anyhow!(
                     "FORGEJO_FLAVOR is \"{bad}\" — expected `forgejo`, `gitea`, or `auto`"
                 )
             })?,
             Err(_) => None,
         };
-        let forgejo = Forge::new(&url, &read_token)
+        let read = ForgeClient::new(&url, &read_token)
             .map_err(|e| anyhow::anyhow!("building the read client: {e}"))?
-            .with_forced_flavor(forced_flavor);
+            .with_forced_flavor(forced);
         let write = match write_token {
-            Some(wt) => Some(Arc::new(
-                Forge::new(&url, &wt)
+            Some(wt) => Some(
+                ForgeClient::new(&url, &wt)
                     .map_err(|e| anyhow::anyhow!("building the write client: {e}"))?
-                    .with_forced_flavor(forced_flavor),
-            )),
+                    .with_forced_flavor(forced),
+            ),
             None => None,
         };
-
-        // `Elevation::new` clamps the default window to `1..=MAX_WRITE_MINUTES`.
-        let minutes = std::env::var("FORGEJO_WRITE_MINUTES")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_WRITE_MINUTES);
-        let elevation = Elevation::new(write, minutes, MAX_WRITE_MINUTES, "FORGEJO_TOKEN_WRITE");
-
-        // Optional push-mirror credential — independent of the read/write API tokens, used only
-        // as the remote password when adding a push mirror. Empty counts as unset.
-        let mirror_token = std::env::var("FORGEJO_MIRROR_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(|t| Arc::new(Zeroizing::new(t)));
-
-        // Optional migration-source credential — again independent of every other token, and
-        // kept apart from the mirror one because it is sent to a different host.
-        let migrate_token = std::env::var("FORGEJO_MIGRATE_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(|t| Arc::new(Zeroizing::new(t)));
-
-        // Release-asset uploads read the local disk and publish what they read, so the capability
-        // is opt-in: without a root, `upload_release_asset` refuses. Deliberately not defaulted to
-        // the working directory — an MCP server's cwd is whatever its client launched it from.
-        let upload_root = std::env::var("FORGEJO_UPLOAD_ROOT")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from);
-        let upload_max_mb = std::env::var("FORGEJO_UPLOAD_MAX_MB")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|mb| *mb > 0)
-            .unwrap_or(DEFAULT_UPLOAD_MAX_MB);
-
-        // Saving downloads writes the local disk, so it is opt-in exactly as uploading is.
-        let download_root = std::env::var("FORGEJO_DOWNLOAD_ROOT")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from);
-        let download_max_mb = std::env::var("FORGEJO_DOWNLOAD_MAX_MB")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|mb| *mb > 0)
-            .unwrap_or(DEFAULT_DOWNLOAD_MAX_MB);
-
-        // The floor the server lists from, and the switches saved for this instance on top.
-        // A typo in FORGEJO_TOOLSETS stops startup: quietly listing fewer tools than intended
-        // would look like a broken server.
-        let floor = match std::env::var("FORGEJO_TOOLSETS") {
-            Ok(raw) if !raw.trim().is_empty() => {
-                toolsets::parse_floor(&raw).map_err(|e| anyhow::anyhow!(e))?
-            }
-            _ => toolsets::BARE_DEFAULT.into_iter().collect(),
-        };
-        let toolset_state = ToolsetState::load(
-            floor,
-            toolsets::state_path(
-                &url,
-                std::env::var_os("XDG_STATE_HOME"),
-                std::env::var_os("HOME"),
-            ),
-        );
-        tracing::info!(
-            target: "forgejo_mcp.startup",
-            toolsets = ?toolset_state.live().iter().map(|s| s.name()).collect::<Vec<_>>(),
-        );
-
-        Ok(Self {
-            tool_router: Self::tool_router(),
-            forgejo: Arc::new(forgejo),
-            elevation: Arc::new(elevation),
-            mirror_token,
-            migrate_token,
-            upload: Arc::new(tools::UploadPolicy {
-                root: upload_root,
-                max_bytes: upload_max_mb.saturating_mul(1024 * 1024),
-            }),
-            download: Arc::new(tools::DownloadPolicy {
-                root: download_root,
-                max_bytes: download_max_mb.saturating_mul(1024 * 1024),
-            }),
-            toolsets: Arc::new(toolset_state),
-        })
+        Ok((Forges::unnamed(read, write, minutes), url))
     }
 
     /// The configured push-mirror credential, if any (`FORGEJO_MIRROR_TOKEN`).
@@ -222,24 +652,118 @@ impl ForgejoMcp {
         self.migrate_token.as_ref().map(|t| t.as_str())
     }
 
-    /// The write client, gated on active write mode (delegates to [`Elevation::client`]).
-    fn write_client(&self) -> Result<&Forge, McpError> {
-        self.elevation.client()
+    /// The credential `migrate_repo` sends to the source, chosen by forge.
+    ///
+    /// With a forges file it is the export token of the forge named in `source_shop`, and only
+    /// when `clone_addr` is on that forge's host; no `source_shop` means a public source and
+    /// no credential. Without a forges file it is `FORGEJO_MIGRATE_TOKEN`, sent as
+    /// `authenticate` asks.
+    fn migrate_credential(
+        &self,
+        params: &mut tools::MigrateRepoParams,
+    ) -> Result<Option<&str>, McpError> {
+        let source = params.source_shop.take().filter(|s| !s.trim().is_empty());
+        if self.forges.platform.is_none() {
+            if let Some(name) = source {
+                self.forges
+                    .counterpart(&name, "source_shop", "clone_addr", &params.clone_addr)?;
+            }
+            return Ok(self.migrate_token());
+        }
+        if params.authenticate == Some(true) || params.auth_username.is_some() {
+            return Err(McpError::invalid_params(
+                "authenticate and auth_username are not used with a forges file: name the \
+                 source forge in source_shop, and its export token is sent. Leave all three \
+                 out for a public source."
+                    .to_owned(),
+                None,
+            ));
+        }
+        let Some(name) = source else {
+            return Ok(None);
+        };
+        let forge =
+            self.forges
+                .counterpart(&name, "source_shop", "clone_addr", &params.clone_addr)?;
+        let Some(token) = &forge.export_token else {
+            return Err(McpError::invalid_params(
+                format!(
+                    "forge `{}` has no export token: name the variable that holds it as \
+                     export_token_env in the forges file, and set that variable for this server",
+                    forge.name
+                ),
+                None,
+            ));
+        };
+        params.authenticate = Some(true);
+        Ok(Some(token.as_str()))
     }
 
-    /// Slides the auto-revert window forward after a successful write.
-    fn extend_window(&self) {
-        self.elevation.extend();
+    /// The credential `add_push_mirror` sends to the remote, chosen by forge.
+    ///
+    /// With a forges file it is the mirror token of the forge named in `target_shop`, and only
+    /// when `remote_address` is on that forge's host; `use_ssh` needs neither. Without a
+    /// forges file it is `FORGEJO_MIRROR_TOKEN`.
+    fn mirror_credential(
+        &self,
+        params: &mut tools::AddPushMirrorParams,
+    ) -> Result<Option<&str>, McpError> {
+        let target = params.target_shop.take().filter(|s| !s.trim().is_empty());
+        if self.forges.platform.is_none() {
+            if let Some(name) = target {
+                self.forges.counterpart(
+                    &name,
+                    "target_shop",
+                    "remote_address",
+                    &params.remote_address,
+                )?;
+            }
+            return Ok(self.mirror_token());
+        }
+        let Some(name) = target else {
+            if params.use_ssh == Some(true) {
+                return Ok(None);
+            }
+            return Err(McpError::invalid_params(
+                "name the forge the mirror pushes to in target_shop: its mirror token is the \
+                 push credential (or set use_ssh=true for key auth)"
+                    .to_owned(),
+                None,
+            ));
+        };
+        let forge = self.forges.counterpart(
+            &name,
+            "target_shop",
+            "remote_address",
+            &params.remote_address,
+        )?;
+        if params.use_ssh == Some(true) {
+            return Ok(None);
+        }
+        let Some(token) = &forge.mirror_token else {
+            return Err(McpError::invalid_params(
+                format!(
+                    "forge `{}` has no mirror token: name the variable that holds it as \
+                     mirror_token_env in the forges file, and set that variable for this \
+                     server (or set use_ssh=true for key auth)",
+                    forge.name
+                ),
+                None,
+            ));
+        };
+        Ok(Some(token.as_str()))
     }
 
-    /// Minutes left in the current write-mode window (0 if inactive).
-    fn minutes_remaining(&self) -> u64 {
-        self.elevation.minutes_remaining()
+    /// The forge a call is for (see [`Forges::shop`]).
+    fn shop(&self, forge_shop: Option<&str>) -> Result<&Shop, McpError> {
+        self.forges.shop(forge_shop)
     }
 
-    /// A short note about the current window, appended to write results.
-    fn window_note(&self) -> String {
-        self.elevation.window_note()
+    /// The read client of the forge a call is for, once the forge has passed its platform check.
+    async fn read(&self, forge_shop: Option<&str>) -> Result<&ForgeClient, McpError> {
+        let shop = self.shop(forge_shop)?;
+        shop.verify().await?;
+        Ok(&shop.read)
     }
 
     /// The tools listed now: the router's, less those of toolsets that are off.
@@ -282,7 +806,7 @@ impl ForgejoMcp {
         if switched.changed {
             notify_tool_list_changed(peer).await;
         }
-        let instance = self.forgejo.base_url();
+        let instance = self.forges.scope();
         let name = set.name();
         let count = set.tools().len();
         let floor = self.toolsets.floor_phrase();
@@ -334,20 +858,27 @@ impl ForgejoMcp {
     #[tool(
         title = "Who am I",
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "Report the account this server's token belongs to, as the forge returns it: login (the owner name for your own repos), full_name, email, is_admin, visibility, created and last_login among others. A cheap first call: it proves the token works, and if it fails, the token or FORGEJO_URL is wrong and no other tool will work either. Use version for the server and forge versions, and write_status for whether writes are possible."
+        description = "Report the account this server's token belongs to, as the forge returns it: login (the owner name for your own repos), full_name, email, is_admin, visibility, created and last_login among others. A cheap first call: it proves the token works, and if it fails, the token or the forge's URL is wrong and no other tool will work either. Use get_version for the server and forge versions, and get_write_status for whether writes are possible."
     )]
-    async fn whoami(&self) -> Result<CallToolResult, McpError> {
-        tools::whoami(&self.forgejo).await
+    async fn get_current_user(
+        &self,
+        Parameters(ForgeOnly { forge_shop }): Parameters<ForgeOnly>,
+    ) -> Result<CallToolResult, McpError> {
+        tools::whoami(self.read(forge_shop.as_deref()).await?).await
     }
 
     /// Reports this MCP server's version and the Forgejo instance version.
     #[tool(
         title = "Server and instance version",
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "Report this MCP server's name and version, the connected instance's URL and version, and whether it is Forgejo or Gitea (`flavor`). Use it to tell whether a version-dependent tool will work: cancel_workflow_run needs Forgejo 16 or later and rerun_workflow Forgejo 17. If the instance can't be reached, instance_version says why instead of the call failing. Use whoami to check the token."
+        description = "Report this MCP server's name and version, the connected instance's URL and version, and whether it is Forgejo or Gitea (`platform`). Use it to tell whether a version-dependent tool will work: cancel_workflow_run needs Forgejo 16 or later and rerun_workflow Forgejo 17. If the instance can't be reached, instance_version says why instead of the call failing. Use get_current_user to check the token."
     )]
-    async fn version(&self) -> Result<CallToolResult, McpError> {
-        tools::version(&self.forgejo).await
+    async fn get_version(
+        &self,
+        Parameters(ForgeOnly { forge_shop }): Parameters<ForgeOnly>,
+    ) -> Result<CallToolResult, McpError> {
+        // Not `read`: this is the tool that still answers when a forge fails its platform check.
+        tools::version(&self.shop(forge_shop.as_deref())?.read).await
     }
 
     /// Lists the authenticated user's repositories.
@@ -358,9 +889,12 @@ impl ForgejoMcp {
     )]
     async fn list_my_repos(
         &self,
-        Parameters(params): Parameters<tools::PageParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::PageParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_my_repos(&self.forgejo, params).await
+        tools::list_my_repos(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists issues in a repository.
@@ -371,9 +905,12 @@ impl ForgejoMcp {
     )]
     async fn list_issues(
         &self,
-        Parameters(params): Parameters<tools::ListIssuesParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListIssuesParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_issues(&self.forgejo, params).await
+        tools::list_issues(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Gets one issue by number.
@@ -384,9 +921,12 @@ impl ForgejoMcp {
     )]
     async fn get_issue(
         &self,
-        Parameters(params): Parameters<tools::RepoItemRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RepoItemRef>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_issue(&self.forgejo, params).await
+        tools::get_issue(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists pull requests in a repository.
@@ -397,9 +937,12 @@ impl ForgejoMcp {
     )]
     async fn list_pull_requests(
         &self,
-        Parameters(params): Parameters<tools::ListPullRequestsParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListPullRequestsParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_pull_requests(&self.forgejo, params).await
+        tools::list_pull_requests(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Gets one pull request by number.
@@ -410,9 +953,12 @@ impl ForgejoMcp {
     )]
     async fn get_pull_request(
         &self,
-        Parameters(params): Parameters<tools::RepoItemRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RepoItemRef>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_pull_request(&self.forgejo, params).await
+        tools::get_pull_request(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Gets one repository's details.
@@ -423,9 +969,12 @@ impl ForgejoMcp {
     )]
     async fn get_repo(
         &self,
-        Parameters(params): Parameters<tools::RepoRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RepoRef>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_repo(&self.forgejo, params).await
+        tools::get_repo(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// The rolled-up CI verdict for a ref.
@@ -436,9 +985,12 @@ impl ForgejoMcp {
     )]
     async fn get_combined_status(
         &self,
-        Parameters(params): Parameters<tools::CombinedStatusParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CombinedStatusParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_combined_status(&self.forgejo, params).await
+        tools::get_combined_status(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists every status reported against a commit.
@@ -449,9 +1001,12 @@ impl ForgejoMcp {
     )]
     async fn get_commit_statuses(
         &self,
-        Parameters(params): Parameters<tools::CommitStatusesParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CommitStatusesParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_commit_statuses(&self.forgejo, params).await
+        tools::get_commit_statuses(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Reads a repository's git tree.
@@ -462,9 +1017,12 @@ impl ForgejoMcp {
     )]
     async fn get_repo_tree(
         &self,
-        Parameters(params): Parameters<tools::RepoTreeParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RepoTreeParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_repo_tree(&self.forgejo, params).await
+        tools::get_repo_tree(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists a repository's branch protection rules.
@@ -475,9 +1033,12 @@ impl ForgejoMcp {
     )]
     async fn list_branch_protections(
         &self,
-        Parameters(params): Parameters<tools::RepoRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RepoRef>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_branch_protections(&self.forgejo, params).await
+        tools::list_branch_protections(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists an account's SSH and GPG keys.
@@ -488,9 +1049,12 @@ impl ForgejoMcp {
     )]
     async fn list_keys(
         &self,
-        Parameters(params): Parameters<tools::ListKeysParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListKeysParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_keys(&self.forgejo, params).await
+        tools::list_keys(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists commits on a ref.
@@ -501,9 +1065,12 @@ impl ForgejoMcp {
     )]
     async fn list_commits(
         &self,
-        Parameters(params): Parameters<tools::ListCommitsParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListCommitsParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_commits(&self.forgejo, params).await
+        tools::list_commits(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Gets one commit.
@@ -514,9 +1081,12 @@ impl ForgejoMcp {
     )]
     async fn get_commit(
         &self,
-        Parameters(params): Parameters<tools::GetCommitParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::GetCommitParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_commit(&self.forgejo, params).await
+        tools::get_commit(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists branches in a repository.
@@ -527,9 +1097,12 @@ impl ForgejoMcp {
     )]
     async fn list_branches(
         &self,
-        Parameters(params): Parameters<tools::ListBranchesParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListBranchesParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_branches(&self.forgejo, params).await
+        tools::list_branches(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Reads a file's contents (or lists a directory) from a repository.
@@ -540,9 +1113,12 @@ impl ForgejoMcp {
     )]
     async fn get_file_contents(
         &self,
-        Parameters(params): Parameters<tools::FileContentsParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::FileContentsParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_file_contents(&self.forgejo, params).await
+        tools::get_file_contents(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Searches repositories.
@@ -553,9 +1129,12 @@ impl ForgejoMcp {
     )]
     async fn search_repos(
         &self,
-        Parameters(params): Parameters<tools::SearchReposParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::SearchReposParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::search_repos(&self.forgejo, params).await
+        tools::search_repos(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists the organizations the user belongs to.
@@ -566,9 +1145,12 @@ impl ForgejoMcp {
     )]
     async fn list_orgs(
         &self,
-        Parameters(params): Parameters<tools::PageParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::PageParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_orgs(&self.forgejo, params).await
+        tools::list_orgs(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists the user's notification threads.
@@ -579,9 +1161,12 @@ impl ForgejoMcp {
     )]
     async fn list_notifications(
         &self,
-        Parameters(params): Parameters<tools::ListNotificationsParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListNotificationsParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_notifications(&self.forgejo, params).await
+        tools::list_notifications(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists the comments on an issue or pull request.
@@ -592,9 +1177,12 @@ impl ForgejoMcp {
     )]
     async fn list_issue_comments(
         &self,
-        Parameters(params): Parameters<tools::ListCommentsParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListCommentsParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_issue_comments(&self.forgejo, params).await
+        tools::list_issue_comments(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists a repository's labels, with its organization's.
@@ -605,9 +1193,12 @@ impl ForgejoMcp {
     )]
     async fn list_labels(
         &self,
-        Parameters(params): Parameters<tools::RepoRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RepoRef>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_labels(&self.forgejo, params).await
+        tools::list_labels(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists a repository's milestones.
@@ -618,9 +1209,12 @@ impl ForgejoMcp {
     )]
     async fn list_milestones(
         &self,
-        Parameters(params): Parameters<tools::ListMilestonesParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListMilestonesParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_milestones(&self.forgejo, params).await
+        tools::list_milestones(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists the reviews on a pull request.
@@ -631,9 +1225,12 @@ impl ForgejoMcp {
     )]
     async fn list_pull_request_reviews(
         &self,
-        Parameters(params): Parameters<tools::ListReviewsParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListReviewsParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_pull_request_reviews(&self.forgejo, params).await
+        tools::list_pull_request_reviews(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Reads one pull-request review.
@@ -644,9 +1241,12 @@ impl ForgejoMcp {
     )]
     async fn get_pull_request_review(
         &self,
-        Parameters(params): Parameters<tools::ReviewRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ReviewRef>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_pull_request_review(&self.forgejo, params).await
+        tools::get_pull_request_review(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists a review's inline comments.
@@ -657,9 +1257,13 @@ impl ForgejoMcp {
     )]
     async fn list_pull_request_review_comments(
         &self,
-        Parameters(params): Parameters<tools::ReviewRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ReviewRef>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_pull_request_review_comments(&self.forgejo, params).await
+        tools::list_pull_request_review_comments(self.read(forge_shop.as_deref()).await?, params)
+            .await
     }
 
     /// Lists the files a pull request changes.
@@ -670,9 +1274,12 @@ impl ForgejoMcp {
     )]
     async fn list_pull_request_files(
         &self,
-        Parameters(params): Parameters<tools::ListPullRequestFilesParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListPullRequestFilesParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_pull_request_files(&self.forgejo, params).await
+        tools::list_pull_request_files(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Reads a pull request's unified diff, optionally one file of it.
@@ -683,9 +1290,12 @@ impl ForgejoMcp {
     )]
     async fn get_pull_request_diff(
         &self,
-        Parameters(params): Parameters<tools::PullRequestDiffParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::PullRequestDiffParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_pull_request_diff(&self.forgejo, params).await
+        tools::get_pull_request_diff(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists a repository's Actions (CI) workflow runs, on either forge.
@@ -696,9 +1306,12 @@ impl ForgejoMcp {
     )]
     async fn list_workflow_runs(
         &self,
-        Parameters(params): Parameters<tools::ListWorkflowRunsParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListWorkflowRunsParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_workflow_runs(&self.forgejo, params).await
+        tools::list_workflow_runs(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Gets one Actions workflow run by id, on either forge.
@@ -709,9 +1322,12 @@ impl ForgejoMcp {
     )]
     async fn get_workflow_run(
         &self,
-        Parameters(params): Parameters<tools::RunRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RunRef>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_workflow_run(&self.forgejo, params).await
+        tools::get_workflow_run(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists the jobs of one Actions run, on either forge.
@@ -722,9 +1338,12 @@ impl ForgejoMcp {
     )]
     async fn list_workflow_jobs(
         &self,
-        Parameters(params): Parameters<tools::RunRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RunRef>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_workflow_jobs(&self.forgejo, params).await
+        tools::list_workflow_jobs(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Reads part of one Actions job's log, on either forge.
@@ -735,33 +1354,63 @@ impl ForgejoMcp {
     )]
     async fn get_job_log(
         &self,
-        Parameters(params): Parameters<tools::JobLogParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::JobLogParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_job_log(&self.forgejo, params).await
+        tools::get_job_log(self.read(forge_shop.as_deref()).await?, params).await
     }
 
-    // --- write mode (deliberate, time-boxed elevation) ---
+    // --- forges and write mode (deliberate, time-boxed elevation, per forge) ---
+
+    /// Lists the forges this server drives.
+    #[tool(
+        title = "List forges",
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "List the forges this server drives: each one's name (what forge_shop takes), URL, platform, whether a write token is configured and whether write mode is on for it. Also lists `counterparts`: every forge in the forges file, of any platform, with whether it has an export token (so migrate_repo can name it as source_shop) or a mirror token (so add_push_mirror can name it as target_shop). When the server drives several forges, every other tool needs forge_shop; when it drives one, forge_shop may be left out. Changes nothing and does not contact any forge."
+    )]
+    async fn list_forges(&self) -> Result<CallToolResult, McpError> {
+        let forges: Vec<_> = self.forges.shops.iter().map(Shop::write_status).collect();
+        let counterparts: Vec<_> = self
+            .forges
+            .counterparts
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "forge": c.name,
+                    "instance": c.url.as_str(),
+                    "platform": c.software.as_str(),
+                    "export_token_configured": c.export_token.is_some(),
+                    "mirror_token_configured": c.mirror_token.is_some(),
+                })
+            })
+            .collect();
+        json_result(&serde_json::json!({
+            "platform": self.forges.platform.map(Platform::as_str),
+            "forges_file": self.forges.platform.is_some(),
+            "forge_shop_required": self.forges.shops.len() > 1,
+            "forges": forges,
+            "counterparts": counterparts,
+        }))
+    }
 
     /// Reports write-mode status (always available).
     #[tool(
         title = "Write mode status",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Report write-mode status: which instance this server writes to, whether a write token is configured, whether write mode is active, and minutes remaining. Changes nothing and does not contact the forge. Call it before a write to learn whether enable_write_mode is needed, or whether no write token is configured, in which case enabling cannot help and the user has to set FORGEJO_TOKEN_WRITE."
+        description = "Report write-mode status for one forge (forge_shop), or for every forge this server drives when forge_shop is left out: the forge and its instance URL, whether a write token is configured, whether write mode is active, and minutes remaining. Changes nothing and does not contact the forge. Call it before a write to learn whether enable_write_mode is needed, or whether no write token is configured, in which case enabling cannot help and the user has to configure one."
     )]
-    async fn write_status(&self) -> Result<CallToolResult, McpError> {
-        let remaining = self.minutes_remaining();
-        json_result(&serde_json::json!({
-            "instance": self.forgejo.base_url(),
-            // Deliberately the non-blocking accessor: this tool reports local elevation state
-            // and must not start depending on the instance being reachable. `null` here means
-            // "not detected yet", not "unknown forge" — `version` will settle it.
-            "flavor": self.forgejo.flavor_if_known().map(Flavor::as_str),
-            "write_token_configured": self.elevation.is_configured(),
-            "write_mode_active": remaining > 0,
-            "minutes_remaining": remaining,
-            "default_window_minutes": self.elevation.default_minutes(),
-            "max_window_minutes": self.elevation.max_minutes(),
-        }))
+    async fn get_write_status(
+        &self,
+        Parameters(ForgeOnly { forge_shop }): Parameters<ForgeOnly>,
+    ) -> Result<CallToolResult, McpError> {
+        let named_one = forge_shop.as_deref().is_some_and(|n| !n.trim().is_empty());
+        if named_one || self.forges.shops.len() == 1 {
+            return json_result(&self.shop(forge_shop.as_deref())?.write_status());
+        }
+        let forges: Vec<_> = self.forges.shops.iter().map(Shop::write_status).collect();
+        json_result(&serde_json::json!({ "forges": forges }))
     }
 
     /// Enters write mode for a limited, sliding window.
@@ -773,29 +1422,37 @@ impl ForgejoMcp {
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = "Enter write mode for a limited time (default 10 min, max 60), required before any write tool. Announce this to the user, naming the instance from the returned `instance` field — several of these servers may be configured against different forges at once."
+        description = "Enter write mode on one forge for a limited time (default 10 min, max 60), required before any write tool on that forge. Write mode is per forge: enabling it on one leaves the others read-only. Announce this to the user, naming the forge and its instance from the returned `forge` and `instance` fields — do not say just \"write mode is on\"."
     )]
     async fn enable_write_mode(
         &self,
-        Parameters(params): Parameters<tools::EnableWriteParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::EnableWriteParams>>,
     ) -> Result<CallToolResult, McpError> {
-        if !self.elevation.is_configured() {
-            return Err(self.elevation.not_configured_error());
+        let shop = self.shop(forge_shop.as_deref())?;
+        if !shop.elevation.is_configured() {
+            return Err(shop.not_configured_error());
         }
-        let minutes = self.elevation.enable(params.minutes);
-        // The instance is named in the note, not just carried as a field, because the note is
+        // Checked before the window opens: a forge that is not the platform its entry says
+        // must not be left writable.
+        shop.verify().await?;
+        let minutes = shop.elevation.enable(params.minutes);
+        // The forge is named in the note, not just carried as a field, because the note is
         // what a model tends to repeat verbatim — and "write mode is on" without saying *where*
         // is precisely the announcement that misleads when several forges are configured.
-        let instance = self.forgejo.base_url();
+        let label = shop.label();
         json_result(&serde_json::json!({
             "write_mode_active": true,
             "minutes": minutes,
-            "instance": instance,
-            "flavor": self.forgejo.flavor().await.as_str(),
+            "forge": shop.name,
+            "instance": shop.read.base_url(),
+            "platform": shop.read.flavor().await.as_str(),
             "note": format!(
-                "Write mode is active on {instance} for {minutes} min (slides forward on each \
+                "Write mode is active on {label} for {minutes} min (slides forward on each \
                  write, then auto-reverts to read-only). Tell the user write mode is on, and \
-                 name that instance — do not say just \"write mode is on\"."
+                 name that forge — do not say just \"write mode is on\"."
             ),
         }))
     }
@@ -809,15 +1466,30 @@ impl ForgejoMcp {
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = "Leave write mode now instead of waiting for it to time out, so write tools are refused again until enable_write_mode. Harmless when write mode is already off. Answers with the instance and write_mode_active=false; tell the user, naming the instance. Call it as soon as a batch of writes is done."
+        description = "Leave write mode now instead of waiting for it to time out, so write tools are refused again until enable_write_mode. With forge_shop, on that forge; without it, on every forge this server drives. Harmless when write mode is already off. Answers with the forges now read-only; tell the user, naming them. Call it as soon as a batch of writes is done."
     )]
-    async fn disable_write_mode(&self) -> Result<CallToolResult, McpError> {
-        self.elevation.disable();
-        let instance = self.forgejo.base_url();
+    async fn disable_write_mode(
+        &self,
+        Parameters(ForgeOnly { forge_shop }): Parameters<ForgeOnly>,
+    ) -> Result<CallToolResult, McpError> {
+        let named_one = forge_shop.as_deref().is_some_and(|n| !n.trim().is_empty());
+        let shops: Vec<&Shop> = if named_one {
+            vec![self.shop(forge_shop.as_deref())?]
+        } else {
+            self.forges.shops.iter().collect()
+        };
+        for shop in &shops {
+            shop.elevation.disable();
+        }
+        let labels: Vec<String> = shops.iter().map(|s| s.label()).collect();
+        let listed = labels.join(", ");
+        let verb = if shops.len() == 1 { "is" } else { "are" };
         json_result(&serde_json::json!({
             "write_mode_active": false,
-            "instance": instance,
-            "note": format!("Write mode is off; {instance} is read-only again."),
+            "forge": shops.first().filter(|_| shops.len() == 1).and_then(|s| s.name.clone()),
+            "instance": shops.first().filter(|_| shops.len() == 1).map(|s| s.read.base_url()),
+            "forges": labels,
+            "note": format!("Write mode is off; {listed} {verb} read-only again."),
         }))
     }
 
@@ -831,7 +1503,7 @@ impl ForgejoMcp {
     )]
     async fn list_toolsets(&self) -> Result<CallToolResult, McpError> {
         json_result(&serde_json::json!({
-            "instance": self.forgejo.base_url(),
+            "instance": self.forges.scope(),
             "default": self.toolsets.floor_phrase(),
             "saved_in": self.toolsets.path().map(|p| p.display().to_string()),
             "always_listed": toolsets::ALWAYS_LISTED,
@@ -893,7 +1565,7 @@ impl ForgejoMcp {
         peer: rmcp::Peer<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let reset = self.toolsets.reset();
-        let instance = self.forgejo.base_url();
+        let instance = self.forges.scope();
         let floor = self.toolsets.floor_phrase();
         if !reset.switched_off.is_empty() || !reset.switched_on.is_empty() {
             notify_tool_list_changed(&peer).await;
@@ -924,9 +1596,12 @@ impl ForgejoMcp {
     )]
     async fn list_releases(
         &self,
-        Parameters(params): Parameters<tools::ListReleasesParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ListReleasesParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_releases(&self.forgejo, params).await
+        tools::list_releases(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Gets one release by its git tag.
@@ -937,9 +1612,12 @@ impl ForgejoMcp {
     )]
     async fn get_release(
         &self,
-        Parameters(params): Parameters<tools::ReleaseTagRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ReleaseTagRef>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::get_release(&self.forgejo, params).await
+        tools::get_release(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Lists the files attached to one release.
@@ -950,9 +1628,12 @@ impl ForgejoMcp {
     )]
     async fn list_release_assets(
         &self,
-        Parameters(params): Parameters<tools::ReleaseRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ReleaseRef>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::list_release_assets(&self.forgejo, params).await
+        tools::list_release_assets(self.read(forge_shop.as_deref()).await?, params).await
     }
 
     /// Downloads one attachment: shown inline when it can be, saved to disk otherwise.
@@ -968,9 +1649,17 @@ impl ForgejoMcp {
     )]
     async fn download_attachment(
         &self,
-        Parameters(params): Parameters<tools::DownloadAttachmentParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::DownloadAttachmentParams>>,
     ) -> Result<CallToolResult, McpError> {
-        tools::download_attachment(&self.forgejo, &self.download, params).await
+        tools::download_attachment(
+            self.read(forge_shop.as_deref()).await?,
+            &self.download,
+            params,
+        )
+        .await
     }
 
     // --- repo management (require write mode) ---
@@ -988,12 +1677,16 @@ impl ForgejoMcp {
     )]
     async fn create_repo(
         &self,
-        Parameters(params): Parameters<tools::CreateRepoParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CreateRepoParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::create_repo(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1010,12 +1703,16 @@ impl ForgejoMcp {
     )]
     async fn edit_repo(
         &self,
-        Parameters(params): Parameters<tools::EditRepoParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::EditRepoParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::edit_repo(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1028,16 +1725,22 @@ impl ForgejoMcp {
             idempotent_hint = false,
             open_world_hint = true
         ),
-        description = "Migrate (copy) a repository from ANOTHER forge/instance into this one — the only way to move issues and PRs across instances, unlike push mirrors which carry git refs only. Give clone_addr (http/https URL on the source) and repo_name. Set service to the source forge (\"gitea\" for Forgejo; the default \"git\" copies refs only) and turn on issues/pull_requests/labels/milestones/releases/wiki, which all default to false. The import runs within the call, which answers with the finished repository (seconds for a small one). A failure can leave an empty repository under repo_name; the error says so, and it must be deleted before retrying under that name. This copies — the source repo is left untouched. Requires write mode. For a private source, the credential comes from the server's FORGEJO_MIGRATE_TOKEN env var — never pass it as an argument. Set authenticate=true to send it; auth_username is only for service git (optional), onedev and codebase, and is refused for gitea, github, gitlab, gogs and gitbucket, whose importers ignore the token when given a username."
+        description = "Migrate (copy) a repository from ANOTHER forge/instance into this one — the only way to move issues and PRs across instances, unlike push mirrors which carry git refs only. Give clone_addr (http/https URL on the source) and repo_name. Set service to the source forge (\"gitea\" for Forgejo; the default \"git\" copies refs only) and turn on issues/pull_requests/labels/milestones/releases/wiki, which all default to false. The import runs within the call, which answers with the finished repository (seconds for a small one). A failure can leave an empty repository under repo_name; the error says so, and it must be deleted before retrying under that name. This copies — the source repo is left untouched. Requires write mode. For a private source, name the forge it is on in source_shop (any forge in the forges file, see list_forges): that forge's export token is sent, and only if clone_addr is on its host — never pass a credential as an argument. Without a forges file the credential is the server's FORGEJO_MIGRATE_TOKEN instead: set authenticate=true to send it; auth_username is only for service git (optional), onedev and codebase, and is refused for gitea, github, gitlab, gogs and gitbucket, whose importers ignore the token when given a username. With a forges file authenticate and auth_username are refused."
     )]
     async fn migrate_repo(
         &self,
-        Parameters(params): Parameters<tools::MigrateRepoParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::MigrateRepoParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
-        let mut result = tools::migrate_repo(client, self.migrate_token(), params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
+        let mut params = params;
+        let credential = self.migrate_credential(&mut params)?;
+        let mut result = tools::migrate_repo(client, credential, params).await?;
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1054,12 +1757,16 @@ impl ForgejoMcp {
     )]
     async fn create_issue(
         &self,
-        Parameters(params): Parameters<tools::CreateIssueParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CreateIssueParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::create_issue(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1076,12 +1783,16 @@ impl ForgejoMcp {
     )]
     async fn create_branch(
         &self,
-        Parameters(params): Parameters<tools::CreateBranchParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CreateBranchParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::create_branch(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1098,12 +1809,16 @@ impl ForgejoMcp {
     )]
     async fn create_pull_request(
         &self,
-        Parameters(params): Parameters<tools::CreatePullRequestParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CreatePullRequestParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::create_pull_request(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1120,12 +1835,16 @@ impl ForgejoMcp {
     )]
     async fn edit_pull_request(
         &self,
-        Parameters(params): Parameters<tools::EditPullRequestParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::EditPullRequestParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::edit_pull_request(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1142,12 +1861,16 @@ impl ForgejoMcp {
     )]
     async fn comment_on_issue(
         &self,
-        Parameters(params): Parameters<tools::CommentOnIssueParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CommentOnIssueParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::comment_on_issue(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1164,12 +1887,16 @@ impl ForgejoMcp {
     )]
     async fn edit_issue_comment(
         &self,
-        Parameters(params): Parameters<tools::EditIssueCommentParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::EditIssueCommentParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::edit_issue_comment(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1186,12 +1913,16 @@ impl ForgejoMcp {
     )]
     async fn edit_issue(
         &self,
-        Parameters(params): Parameters<tools::EditIssueParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::EditIssueParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::edit_issue(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1208,12 +1939,16 @@ impl ForgejoMcp {
     )]
     async fn create_label(
         &self,
-        Parameters(params): Parameters<tools::CreateLabelParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CreateLabelParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::create_label(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1230,12 +1965,16 @@ impl ForgejoMcp {
     )]
     async fn edit_label(
         &self,
-        Parameters(params): Parameters<tools::EditLabelParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::EditLabelParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::edit_label(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1252,12 +1991,16 @@ impl ForgejoMcp {
     )]
     async fn delete_label(
         &self,
-        Parameters(params): Parameters<tools::LabelRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::LabelRef>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::delete_label(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1274,12 +2017,16 @@ impl ForgejoMcp {
     )]
     async fn create_milestone(
         &self,
-        Parameters(params): Parameters<tools::CreateMilestoneParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CreateMilestoneParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::create_milestone(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1296,12 +2043,16 @@ impl ForgejoMcp {
     )]
     async fn edit_milestone(
         &self,
-        Parameters(params): Parameters<tools::EditMilestoneParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::EditMilestoneParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::edit_milestone(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1318,12 +2069,16 @@ impl ForgejoMcp {
     )]
     async fn delete_milestone(
         &self,
-        Parameters(params): Parameters<tools::MilestoneRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::MilestoneRef>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::delete_milestone(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1340,12 +2095,16 @@ impl ForgejoMcp {
     )]
     async fn merge_pull_request(
         &self,
-        Parameters(params): Parameters<tools::MergePullRequestParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::MergePullRequestParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::merge_pull_request(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1362,12 +2121,16 @@ impl ForgejoMcp {
     )]
     async fn create_pull_request_review(
         &self,
-        Parameters(params): Parameters<tools::CreatePullRequestReviewParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CreatePullRequestReviewParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::create_pull_request_review(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1384,12 +2147,16 @@ impl ForgejoMcp {
     )]
     async fn submit_pull_request_review(
         &self,
-        Parameters(params): Parameters<tools::SubmitPullRequestReviewParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::SubmitPullRequestReviewParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::submit_pull_request_review(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1406,12 +2173,16 @@ impl ForgejoMcp {
     )]
     async fn delete_pull_request_review(
         &self,
-        Parameters(params): Parameters<tools::ReviewRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::ReviewRef>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::delete_pull_request_review(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1428,12 +2199,16 @@ impl ForgejoMcp {
     )]
     async fn dismiss_pull_request_review(
         &self,
-        Parameters(params): Parameters<tools::DismissPullRequestReviewParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::DismissPullRequestReviewParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::dismiss_pull_request_review(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1450,12 +2225,16 @@ impl ForgejoMcp {
     )]
     async fn request_pull_request_reviewers(
         &self,
-        Parameters(params): Parameters<tools::RequestReviewersParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RequestReviewersParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::request_pull_request_reviewers(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1472,12 +2251,16 @@ impl ForgejoMcp {
     )]
     async fn delete_branch(
         &self,
-        Parameters(params): Parameters<tools::DeleteBranchParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::DeleteBranchParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::delete_branch(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1494,12 +2277,16 @@ impl ForgejoMcp {
     )]
     async fn create_or_update_file(
         &self,
-        Parameters(params): Parameters<tools::CreateOrUpdateFileParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CreateOrUpdateFileParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::create_or_update_file(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1516,12 +2303,16 @@ impl ForgejoMcp {
     )]
     async fn delete_file(
         &self,
-        Parameters(params): Parameters<tools::DeleteFileParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::DeleteFileParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::delete_file(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1538,12 +2329,16 @@ impl ForgejoMcp {
     )]
     async fn delete_repo(
         &self,
-        Parameters(params): Parameters<tools::DeleteRepoParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::DeleteRepoParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::delete_repo(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1558,16 +2353,22 @@ impl ForgejoMcp {
             idempotent_hint = false,
             open_world_hint = true
         ),
-        description = "Add a push mirror so Forgejo/Codeberg auto-pushes this repo to an external remote (e.g. a GitHub mirror), keeping it in sync without a local `git push`. Requires write mode. The push credential is taken from the server's FORGEJO_MIRROR_TOKEN env var — never pass it as an argument; or set use_ssh=true for key auth."
+        description = "Add a push mirror so Forgejo/Codeberg auto-pushes this repo to an external remote (e.g. a GitHub mirror), keeping it in sync without a local `git push`. Requires write mode. Name the forge it pushes to in target_shop (any forge in the forges file, see list_forges): that forge's mirror token is the push credential, sent only if remote_address is on its host — never pass a credential as an argument; or set use_ssh=true for key auth, which needs no target_shop. Without a forges file the credential is the server's FORGEJO_MIRROR_TOKEN instead."
     )]
     async fn add_push_mirror(
         &self,
-        Parameters(params): Parameters<tools::AddPushMirrorParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::AddPushMirrorParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
-        let mut result = tools::add_push_mirror(client, self.mirror_token(), params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
+        let mut params = params;
+        let credential = self.mirror_credential(&mut params)?;
+        let mut result = tools::add_push_mirror(client, credential, params).await?;
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1579,11 +2380,15 @@ impl ForgejoMcp {
     )]
     async fn list_push_mirrors(
         &self,
-        Parameters(params): Parameters<tools::RepoRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RepoRef>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::list_push_mirrors(client, params).await?;
-        result.content.push(ContentBlock::text(self.window_note()));
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1600,12 +2405,16 @@ impl ForgejoMcp {
     )]
     async fn delete_push_mirror(
         &self,
-        Parameters(params): Parameters<tools::DeletePushMirrorParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::DeletePushMirrorParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::delete_push_mirror(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1622,12 +2431,16 @@ impl ForgejoMcp {
     )]
     async fn sync_push_mirrors(
         &self,
-        Parameters(params): Parameters<tools::RepoRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RepoRef>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::sync_push_mirrors(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1646,12 +2459,16 @@ impl ForgejoMcp {
     )]
     async fn create_release(
         &self,
-        Parameters(params): Parameters<tools::CreateReleaseParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::CreateReleaseParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::create_release(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1668,12 +2485,16 @@ impl ForgejoMcp {
     )]
     async fn edit_release(
         &self,
-        Parameters(params): Parameters<tools::EditReleaseParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::EditReleaseParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::edit_release(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1690,12 +2511,16 @@ impl ForgejoMcp {
     )]
     async fn upload_issue_attachment(
         &self,
-        Parameters(params): Parameters<tools::UploadIssueAttachmentParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::UploadIssueAttachmentParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::upload_issue_attachment(client, &self.upload, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1712,12 +2537,16 @@ impl ForgejoMcp {
     )]
     async fn upload_release_asset(
         &self,
-        Parameters(params): Parameters<tools::UploadReleaseAssetParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::UploadReleaseAssetParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::upload_release_asset(client, &self.upload, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1734,12 +2563,16 @@ impl ForgejoMcp {
     )]
     async fn delete_release_asset(
         &self,
-        Parameters(params): Parameters<tools::DeleteReleaseAssetParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::DeleteReleaseAssetParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::delete_release_asset(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1758,12 +2591,16 @@ impl ForgejoMcp {
     )]
     async fn dispatch_workflow(
         &self,
-        Parameters(params): Parameters<tools::DispatchWorkflowParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::DispatchWorkflowParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::dispatch_workflow(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1780,12 +2617,16 @@ impl ForgejoMcp {
     )]
     async fn cancel_workflow_run(
         &self,
-        Parameters(params): Parameters<tools::RunRef>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RunRef>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::cancel_workflow_run(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 
@@ -1802,12 +2643,16 @@ impl ForgejoMcp {
     )]
     async fn rerun_workflow(
         &self,
-        Parameters(params): Parameters<tools::RerunWorkflowParams>,
+        Parameters(OnForge {
+            forge_shop,
+            args: params,
+        }): Parameters<OnForge<tools::RerunWorkflowParams>>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.write_client()?;
+        let shop = self.shop(forge_shop.as_deref())?;
+        let client = shop.write().await?;
         let mut result = tools::rerun_workflow(client, params).await?;
-        self.extend_window();
-        result.content.push(ContentBlock::text(self.window_note()));
+        shop.extend_window();
+        result.content.push(ContentBlock::text(shop.window_note()));
         Ok(result)
     }
 }
@@ -1831,9 +2676,13 @@ impl ServerHandler for ForgejoMcp {
         info.server_info = Implementation::new("forgejo-mcp-rs", env!("CARGO_PKG_VERSION"));
         info.instructions = Some(
             "Tools for inspecting a Forgejo, Codeberg or Gitea account and its repositories \
-             (user, repos, issues, pull requests, search). Configured via FORGEJO_URL and \
-             FORGEJO_TOKEN; the instance flavor is detected automatically and can be pinned \
-             with FORGEJO_FLAVOR. \
+             (user, repos, issues, pull requests, search). \
+             One server entry drives every forge of one platform (Forgejo or Gitea) named in \
+             the forges file: list_forges shows them. Each tool that reaches a forge takes \
+             forge_shop, the forge's name there; it may be left out when the server drives a \
+             single forge and is required, on reads too, when it drives several, so nothing \
+             lands on a forge by default. A server configured the older way, through \
+             FORGEJO_URL and FORGEJO_TOKEN, is a single unnamed forge and takes no forge_shop. \
              Tools come in toolsets (account, repositories, files, branches, issues, \
              pull_requests, actions, releases, push_mirrors), and only the sets that are on are \
              listed: by default account and repositories. When a task needs a tool you do not \
@@ -1845,10 +2694,10 @@ impl ServerHandler for ForgejoMcp {
              delete_repo) \
              require BOTH a configured write token and deliberately entering write mode via \
              enable_write_mode — a time-boxed elevation (default 10 min, max 60) that \
-             auto-reverts. When you enable write mode or perform a write, say so to the user, \
-             naming the instance from the `instance` field these tools return: several of \
-             these servers may be configured at once against different forges, so \
-             \"write mode is on\" without naming the instance is ambiguous. \
+             auto-reverts. Write mode is per forge: opening it on one leaves the others \
+             read-only. When you enable write mode or perform a write, say so to the user, \
+             naming the forge and its instance from the `forge` and `instance` fields these \
+             tools return: \"write mode is on\" without saying where is ambiguous. \
              delete_repo needs a `confirm` argument exactly equal to \"owner/repo\". \
              The other writes need write mode too: create_issue, edit_issue (which also closes \
              or reopens an issue or pull request), comment_on_issue, edit_issue_comment, \
@@ -1862,13 +2711,16 @@ impl ServerHandler for ForgejoMcp {
              and refuse a stale one; merge_pull_request takes head_sha the same way, so a \
              change pushed after you looked is never merged or overwritten unseen. \
              Push-mirror tools (add/list/delete/sync_push_mirrors) also require write mode; \
-             add_push_mirror reads the remote push credential from the server's \
-             FORGEJO_MIRROR_TOKEN env var (or use_ssh=true) — never pass a token as an argument. \
+             add_push_mirror takes target_shop, the forge it pushes to, and sends that forge's \
+             mirror token only when remote_address is on its host (or use_ssh=true) — never \
+             pass a token as an argument. \
              migrate_repo copies a repo in from ANOTHER instance and is the only tool that can \
              carry issues/PRs across instances (push mirrors are git-only); it requires write \
-             mode, answers once the import has finished, leaves the source untouched, and takes \
-             any source credential from FORGEJO_MIGRATE_TOKEN (send it with authenticate=true) \
-             — again never as an argument. \
+             mode, answers once the import has finished, leaves the source untouched, and for a \
+             private source takes source_shop, the forge it copies from, sending that forge's \
+             export token only when clone_addr is on its host — again never as an argument. \
+             Without a forges file those two credentials come from FORGEJO_MIRROR_TOKEN and \
+             FORGEJO_MIGRATE_TOKEN (the latter sent with authenticate=true). \
              Releases: list_releases, get_release (by tag) and list_release_assets are \
              read-only; create_release, edit_release, upload_release_asset and \
              delete_release_asset require write mode. To publish a build, look the tag up \
@@ -1953,9 +2805,10 @@ impl ServerHandler for ForgejoMcp {
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, ContentBlock, Elevation, Flavor, Forge, ForgejoMcp, MAX_WRITE_MINUTES, Toolset,
-        ToolsetState, Url, toolsets,
+        Arc, ContentBlock, ForgeClient, ForgeOnly, ForgejoMcp, Forges, OnForge, Platform, Toolset,
+        ToolsetState, Url, forges, tools, toolsets,
     };
+    use rmcp::handler::server::wrapper::Parameters;
 
     /// A server with dummy clients (no network is touched by the logic under test). The
     /// write-mode gating itself is tested in `crate::mcp_core::Elevation`; here we only cover the
@@ -1964,39 +2817,118 @@ mod tests {
         server_at("https://codeberg.org", with_write, None)
     }
 
-    /// As [`server`], but bound to a named instance — for the write-mode reporting, whose whole
-    /// point is telling two configured forges apart.
-    ///
-    /// `flavor` pins the detection so that tools calling `Forge::flavor` short-circuit instead
-    /// of reaching the network; pass `None` to test the undetected state.
-    fn server_at(base: &str, with_write: bool, flavor: Option<Flavor>) -> ForgejoMcp {
-        let url = Url::parse(base).unwrap();
-        let read = Arc::new(Forge::new(&url, "ro").unwrap().with_forced_flavor(flavor));
-        let write = with_write
-            .then(|| Arc::new(Forge::new(&url, "rw").unwrap().with_forced_flavor(flavor)));
+    /// A server over `forges`, with every toolset on and nothing saved, and no local-disk roots.
+    fn with_forges(forges: Forges) -> ForgejoMcp {
         ForgejoMcp {
             tool_router: ForgejoMcp::tool_router(),
-            forgejo: read,
-            elevation: Arc::new(Elevation::new(
-                write,
-                10,
-                MAX_WRITE_MINUTES,
-                "FORGEJO_TOKEN_WRITE",
-            )),
+            forges: Arc::new(forges),
             mirror_token: None,
             migrate_token: None,
             // Uploads off by default, matching an unset FORGEJO_UPLOAD_ROOT.
-            upload: Arc::new(crate::forgejo::tools::UploadPolicy {
+            upload: Arc::new(tools::UploadPolicy {
                 root: None,
                 max_bytes: 100 * 1024 * 1024,
             }),
-            download: Arc::new(crate::forgejo::tools::DownloadPolicy {
+            download: Arc::new(tools::DownloadPolicy {
                 root: None,
                 max_bytes: 100 * 1024 * 1024,
             }),
             // Every set on and nothing saved: the tool tests here are about the tools.
             toolsets: Arc::new(ToolsetState::load(Toolset::ALL.into_iter().collect(), None)),
         }
+    }
+
+    /// As [`server`], but bound to one instance, as the `FORGEJO_*` variables configure it: a
+    /// single unnamed forge.
+    ///
+    /// `flavor` pins the detection so that tools calling `ForgeClient::flavor` short-circuit instead
+    /// of reaching the network; pass `None` to test the undetected state.
+    fn server_at(base: &str, with_write: bool, flavor: Option<Platform>) -> ForgejoMcp {
+        let url = Url::parse(base).unwrap();
+        let client = |token: &str| {
+            ForgeClient::new(&url, token)
+                .unwrap()
+                .with_forced_flavor(flavor)
+        };
+        with_forges(Forges::unnamed(
+            client("ro"),
+            with_write.then(|| client("rw")),
+            10,
+        ))
+    }
+
+    /// Three forges on a port nothing listens on, so the platform check settles nothing and no
+    /// test waits on a network: two Forgejo, one Gitea, and GitHub as a mirror target only.
+    const FILE: &str = r#"
+[forges.Codeberg]
+url = "http://127.0.0.1:9/codeberg"
+platform = "forgejo"
+read_token_env = "CB_R"
+write_token_env = "CB_W"
+export_token_env = "CB_X"
+
+[forges.ManCave]
+url = "http://127.0.0.1:9/mancave"
+platform = "forgejo"
+read_token_env = "MC_R"
+
+[forges.GardenShed]
+url = "https://git.gardenshed.example"
+platform = "gitea"
+read_token_env = "GS_R"
+write_token_env = "GS_W"
+export_token_env = "GS_X"
+
+[forges.GitHub]
+url = "https://github.com"
+platform = "github"
+mirror_token_env = "GH_M"
+"#;
+
+    const VARS: [(&str, &str); 8] = [
+        ("GS_X", "gs-export"),
+        ("CB_R", "cb-read"),
+        ("CB_W", "cb-write"),
+        ("CB_X", "cb-export"),
+        ("MC_R", "mc-read"),
+        ("GS_R", "gs-read"),
+        ("GS_W", "gs-write"),
+        ("GH_M", "gh-mirror"),
+    ];
+
+    /// The forges of `platform` in `file`, with tokens from `vars`.
+    fn named_forges(
+        file: &str,
+        platform: Platform,
+        vars: &[(&str, &str)],
+    ) -> anyhow::Result<Forges> {
+        let decls = forges::parse(file)?;
+        let var = |name: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| (*v).to_owned())
+        };
+        Forges::named(&decls, platform, 10, &var)
+    }
+
+    /// A server driving the forges of `platform` in [`FILE`].
+    fn named(platform: Platform) -> ForgejoMcp {
+        with_forges(named_forges(FILE, platform, &VARS).unwrap())
+    }
+
+    /// A tool's arguments addressed to a forge.
+    fn on<T>(forge: Option<&str>, args: T) -> Parameters<OnForge<T>> {
+        Parameters(OnForge {
+            forge_shop: forge.map(str::to_owned),
+            args,
+        })
+    }
+
+    /// The arguments of a tool that takes only the forge.
+    fn only(forge: Option<&str>) -> Parameters<ForgeOnly> {
+        Parameters(ForgeOnly {
+            forge_shop: forge.map(str::to_owned),
+        })
     }
 
     /// Extracts the JSON a tool returned, for the write-mode reporting tests.
@@ -2015,22 +2947,21 @@ mod tests {
     #[tokio::test]
     async fn entering_write_mode_names_the_instance_it_applies_to() {
         for (base, flavor) in [
-            ("https://codeberg.org", Flavor::Forgejo),
-            ("https://gitea.com", Flavor::Gitea),
+            ("https://codeberg.org", Platform::Forgejo),
+            ("https://gitea.com", Platform::Gitea),
         ] {
             // Pinned so the flavor needs no `GET /version`: these tests must not touch the
             // network.
             let s = server_at(base, true, Some(flavor));
             let v = result_json(
-                &s.enable_write_mode(rmcp::handler::server::wrapper::Parameters(
-                    super::tools::EnableWriteParams { minutes: Some(5) },
-                ))
-                .await
-                .unwrap(),
+                &s.enable_write_mode(on(None, tools::EnableWriteParams { minutes: Some(5) }))
+                    .await
+                    .unwrap(),
             );
             assert_eq!(v["write_mode_active"], true);
             assert_eq!(v["instance"], format!("{base}/"));
-            assert_eq!(v["flavor"], flavor.as_str());
+            assert_eq!(v["platform"], flavor.as_str());
+            assert!(v["forge"].is_null(), "the FORGEJO_* forge has no name");
             // The note is what a model repeats back, so the instance must be in the prose too,
             // not merely available in a field beside it.
             let note = v["note"].as_str().unwrap();
@@ -2040,8 +2971,8 @@ mod tests {
 
     #[tokio::test]
     async fn leaving_write_mode_names_the_instance_too() {
-        let s = server_at("https://gitea.com", true, Some(Flavor::Gitea));
-        let v = result_json(&s.disable_write_mode().await.unwrap());
+        let s = server_at("https://gitea.com", true, Some(Platform::Gitea));
+        let v = result_json(&s.disable_write_mode(only(None)).await.unwrap());
         assert_eq!(v["write_mode_active"], false);
         assert_eq!(v["instance"], "https://gitea.com/");
         assert!(v["note"].as_str().unwrap().contains("gitea.com"));
@@ -2051,8 +2982,9 @@ mod tests {
     async fn editing_a_discussion_comment_requires_write_mode() {
         let s = server_at("http://127.0.0.1:9/", true, None);
         let err = s
-            .edit_issue_comment(rmcp::handler::server::wrapper::Parameters(
-                super::tools::EditIssueCommentParams {
+            .edit_issue_comment(on(
+                None,
+                tools::EditIssueCommentParams {
                     owner: "o".into(),
                     repo: "r".into(),
                     comment_id: 71,
@@ -2064,16 +2996,413 @@ mod tests {
         assert!(err.message.contains("call enable_write_mode first"));
     }
 
-    /// `write_status` must stay local: it is the tool you reach for when the instance is
-    /// misbehaving, so it reports the flavor only if already settled rather than detecting one.
+    /// `get_write_status` must stay local: it is the tool you reach for when the instance is
+    /// misbehaving, so it reports the platform only if already settled rather than detecting one.
     #[tokio::test]
     async fn write_status_reports_the_instance_without_reaching_it() {
-        // An unresolvable host: any attempt to detect the flavor here would hang or fail.
+        // An unresolvable host: any attempt to detect the platform here would hang or fail.
         let s = server_at("https://example.invalid", true, None);
-        let v = result_json(&s.write_status().await.unwrap());
+        let v = result_json(&s.get_write_status(only(None)).await.unwrap());
         assert_eq!(v["instance"], "https://example.invalid/");
-        assert!(v["flavor"].is_null(), "undetected flavor reports as null");
+        assert!(
+            v["platform"].is_null(),
+            "undetected platform reports as null"
+        );
         assert_eq!(v["write_token_configured"], true);
+    }
+
+    // --- forges ---
+
+    /// With several forges nothing lands on one by default: every call names its forge, reads
+    /// included, and a wrong name is answered with the right ones.
+    #[test]
+    fn with_several_forges_every_call_names_one() {
+        let s = named(Platform::Forgejo);
+        let err = s.shop(None).err().unwrap().message;
+        assert!(err.contains("Codeberg, ManCave"), "{err}");
+        assert!(s.shop(Some("  ")).is_err(), "blank is not a name");
+        assert_eq!(
+            s.shop(Some("mancave")).unwrap().name.as_deref(),
+            Some("ManCave")
+        );
+        let unknown = s.shop(Some("Attic")).err().unwrap().message;
+        assert!(unknown.contains("no forge named `Attic`"), "{unknown}");
+        assert!(unknown.contains("Codeberg, ManCave"), "{unknown}");
+        // A forge of the other platform is known, and said to be another server's.
+        let other = s.shop(Some("GardenShed")).err().unwrap().message;
+        assert!(other.contains("not a forgejo forge"), "{other}");
+    }
+
+    #[test]
+    fn a_server_with_one_forge_does_not_need_it_named() {
+        let s = named(Platform::Gitea);
+        assert_eq!(s.shop(None).unwrap().name.as_deref(), Some("GardenShed"));
+        assert_eq!(
+            s.shop(Some("GardenShed")).unwrap().name.as_deref(),
+            Some("GardenShed")
+        );
+    }
+
+    #[test]
+    fn the_unnamed_forge_refuses_a_name() {
+        let s = server(true);
+        assert!(s.shop(None).is_ok());
+        let err = s.shop(Some("Codeberg")).err().unwrap().message;
+        assert!(err.contains("single unnamed forge"), "{err}");
+    }
+
+    #[test]
+    fn a_forge_to_drive_needs_its_own_read_token() {
+        let without = |gone: &str| {
+            let vars: Vec<_> = VARS.iter().copied().filter(|(n, _)| *n != gone).collect();
+            named_forges(FILE, Platform::Forgejo, &vars)
+        };
+        let err = without("MC_R").err().unwrap().to_string();
+        assert!(err.contains("ManCave") && err.contains("MC_R"), "{err}");
+        // A missing write token only leaves that forge read-only.
+        let forges = without("CB_W").unwrap();
+        assert!(forges.shops.iter().all(|s| !s.elevation.is_configured()));
+        // The same token in both slots is refused, as it always was.
+        let mut same = VARS.to_vec();
+        same.retain(|(n, _)| *n != "CB_W");
+        same.push(("CB_W", "cb-read"));
+        let err = named_forges(FILE, Platform::Forgejo, &same)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("different tokens"), "{err}");
+        // A file with nothing for this platform does not start.
+        let only_github = "[forges.GitHub]\nurl = \"https://github.com\"\nplatform = \"github\"\n";
+        assert!(named_forges(only_github, Platform::Gitea, &VARS).is_err());
+    }
+
+    /// Opening writes on one forge leaves the others read-only.
+    #[tokio::test]
+    async fn write_mode_is_per_forge() {
+        let file = FILE.replace(
+            "read_token_env = \"MC_R\"",
+            "read_token_env = \"MC_R\"\nwrite_token_env = \"MC_W\"",
+        );
+        let mut vars = VARS.to_vec();
+        vars.push(("MC_W", "mc-write"));
+        let s = with_forges(named_forges(&file, Platform::Forgejo, &vars).unwrap());
+
+        let needs_name = s
+            .enable_write_mode(on(None, tools::EnableWriteParams { minutes: None }))
+            .await
+            .unwrap_err();
+        assert!(needs_name.message.contains("name one in forge_shop"));
+
+        let v = result_json(
+            &s.enable_write_mode(on(
+                Some("ManCave"),
+                tools::EnableWriteParams { minutes: Some(5) },
+            ))
+            .await
+            .unwrap(),
+        );
+        assert_eq!(v["forge"], "ManCave");
+        assert_eq!(v["platform"], "forgejo");
+        let note = v["note"].as_str().unwrap();
+        assert!(
+            note.contains("ManCave (http://127.0.0.1:9/mancave/)"),
+            "{note}"
+        );
+
+        let all = result_json(&s.get_write_status(only(None)).await.unwrap());
+        let active: Vec<_> = all["forges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["forge"].as_str().unwrap(),
+                    f["write_mode_active"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(active, [("Codeberg", false), ("ManCave", true)]);
+
+        // A write on the forge that was not opened is refused, naming it.
+        let refused = s
+            .shop(Some("Codeberg"))
+            .unwrap()
+            .write()
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            refused.message.contains("not active for Codeberg"),
+            "{}",
+            refused.message
+        );
+        assert!(s.shop(Some("ManCave")).unwrap().write().await.is_ok());
+        let note = s.shop(Some("ManCave")).unwrap().window_note();
+        assert!(note.contains("active for ManCave"), "{note}");
+
+        // Leaving write mode without a name closes every forge.
+        s.shop(Some("Codeberg")).unwrap().elevation.enable(None);
+        let off = result_json(&s.disable_write_mode(only(None)).await.unwrap());
+        assert_eq!(off["forges"].as_array().unwrap().len(), 2);
+        assert!(
+            s.forges
+                .shops
+                .iter()
+                .all(|shop| shop.elevation.minutes_remaining() == 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forge_without_a_write_token_says_which_forge() {
+        let s = named(Platform::Forgejo);
+        let err = s
+            .enable_write_mode(on(
+                Some("ManCave"),
+                tools::EnableWriteParams { minutes: None },
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("no write token is configured for ManCave"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("write_token_env"));
+    }
+
+    #[tokio::test]
+    async fn list_forges_shows_what_is_driven_and_what_can_be_named() {
+        let s = named(Platform::Forgejo);
+        let v = result_json(&s.list_forges().await.unwrap());
+        assert_eq!(v["platform"], "forgejo");
+        assert_eq!(v["forge_shop_required"], true);
+        let driven: Vec<_> = v["forges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["forge"].as_str().unwrap(),
+                    f["write_token_configured"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(driven, [("Codeberg", true), ("ManCave", false)]);
+        let github = v["counterparts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["forge"] == "GitHub")
+            .unwrap();
+        assert_eq!(github["platform"], "github");
+        assert_eq!(github["mirror_token_configured"], true);
+        assert_eq!(github["export_token_configured"], false);
+        // No token is ever in the listing.
+        let text = v.to_string();
+        for (_, secret) in VARS {
+            assert!(!text.contains(secret), "{secret} leaked");
+        }
+
+        let unnamed = result_json(&server(true).list_forges().await.unwrap());
+        assert_eq!(unnamed["forges_file"], false);
+        assert_eq!(unnamed["forge_shop_required"], false);
+        assert!(unnamed["forges"][0]["forge"].is_null());
+    }
+
+    fn migrate_from(clone_addr: &str, source: Option<&str>) -> tools::MigrateRepoParams {
+        serde_json::from_value(serde_json::json!({
+            "clone_addr": clone_addr,
+            "repo_name": "copy",
+            "source_shop": source,
+        }))
+        .unwrap()
+    }
+
+    /// A forge's export token goes only to that forge's own host.
+    #[test]
+    fn a_migration_credential_is_bound_to_its_forge() {
+        let s = named(Platform::Forgejo);
+
+        let mut ok = migrate_from("https://git.gardenshed.example/o/r.git", Some("gardenshed"));
+        assert_eq!(s.migrate_credential(&mut ok).unwrap(), Some("gs-export"));
+        assert_eq!(ok.authenticate, Some(true), "the token is sent");
+
+        let mut elsewhere = migrate_from("https://evil.example/o/r.git", Some("GardenShed"));
+        let err = s.migrate_credential(&mut elsewhere).unwrap_err().message;
+        assert!(err.contains("not on GardenShed's host"), "{err}");
+
+        let mut lookalike = migrate_from(
+            "https://git.gardenshed.example.evil.example/o/r",
+            Some("GardenShed"),
+        );
+        assert!(s.migrate_credential(&mut lookalike).is_err());
+
+        let mut public = migrate_from("https://example.org/o/r.git", None);
+        assert_eq!(s.migrate_credential(&mut public).unwrap(), None);
+        assert_eq!(public.authenticate, None);
+
+        let mut no_token = migrate_from("https://github.com/o/r.git", Some("GitHub"));
+        let err = s.migrate_credential(&mut no_token).unwrap_err().message;
+        assert!(err.contains("no export token"), "{err}");
+
+        let mut unknown = migrate_from("https://example.org/o/r.git", Some("Attic"));
+        assert!(s.migrate_credential(&mut unknown).is_err());
+
+        // The unbound way of asking is refused once forges are named.
+        let mut old = migrate_from("https://git.gardenshed.example/o/r.git", None);
+        old.authenticate = Some(true);
+        let err = s.migrate_credential(&mut old).unwrap_err().message;
+        assert!(err.contains("source_shop"), "{err}");
+    }
+
+    #[test]
+    fn without_a_forges_file_migration_keeps_its_variable() {
+        let mut s = server(true);
+        s.migrate_token = Some(Arc::new(zeroize::Zeroizing::new("src_tok".to_owned())));
+        let mut plain = migrate_from("https://example.org/o/r.git", None);
+        assert_eq!(s.migrate_credential(&mut plain).unwrap(), Some("src_tok"));
+        let mut named = migrate_from("https://example.org/o/r.git", Some("GardenShed"));
+        let err = s.migrate_credential(&mut named).unwrap_err().message;
+        assert!(err.contains("needs a forges file"), "{err}");
+    }
+
+    fn mirror_to(remote: &str, target: Option<&str>, use_ssh: bool) -> tools::AddPushMirrorParams {
+        serde_json::from_value(serde_json::json!({
+            "owner": "o",
+            "repo": "r",
+            "remote_address": remote,
+            "remote_username": "me",
+            "use_ssh": use_ssh,
+            "target_shop": target,
+        }))
+        .unwrap()
+    }
+
+    /// A forge's mirror token goes only to that forge's own host.
+    #[test]
+    fn a_mirror_credential_is_bound_to_its_forge() {
+        let s = named(Platform::Forgejo);
+        let mut ok = mirror_to("https://github.com/me/r.git", Some("GitHub"), false);
+        assert_eq!(s.mirror_credential(&mut ok).unwrap(), Some("gh-mirror"));
+
+        let mut elsewhere = mirror_to("https://evil.example/me/r.git", Some("GitHub"), false);
+        let err = s.mirror_credential(&mut elsewhere).unwrap_err().message;
+        assert!(err.contains("not on GitHub's host"), "{err}");
+
+        let mut unnamed = mirror_to("https://github.com/me/r.git", None, false);
+        let err = s.mirror_credential(&mut unnamed).unwrap_err().message;
+        assert!(err.contains("target_shop"), "{err}");
+
+        // Key auth sends no credential, so it needs no forge.
+        let mut ssh = mirror_to("git@github.com:me/r.git", None, true);
+        assert_eq!(s.mirror_credential(&mut ssh).unwrap(), None);
+
+        let mut no_token = mirror_to(
+            "http://127.0.0.1:9/mancave/me/r.git",
+            Some("ManCave"),
+            false,
+        );
+        let err = s.mirror_credential(&mut no_token).unwrap_err().message;
+        assert!(err.contains("no mirror token"), "{err}");
+    }
+
+    /// The file's platform picks the endpoints, so a forge that answers as the other platform
+    /// is refused rather than sent them.
+    #[tokio::test]
+    async fn a_forge_that_is_not_the_platform_its_entry_says_is_refused() {
+        use crate::forgejo::tools::review_tests::stub;
+
+        // A bare version and a 404 from Forgejo's own API: this is a Gitea.
+        let (probe, server) = stub(vec![
+            (200, serde_json::json!({ "version": "28.4.0" })),
+            (404, serde_json::Value::Null),
+        ]);
+        let file = format!(
+            "[forges.Shed]\nurl = \"{}\"\nplatform = \"forgejo\"\nread_token_env = \"R\"\nwrite_token_env = \"W\"\n",
+            probe.base_url()
+        );
+        let s =
+            with_forges(named_forges(&file, Platform::Forgejo, &[("R", "r"), ("W", "w")]).unwrap());
+        let err = s.read(None).await.err().unwrap().message;
+        assert!(err.contains("declared as platform `forgejo`"), "{err}");
+        assert!(err.contains("answers as gitea"), "{err}");
+        // Remembered: the second refusal makes no request, and write mode will not open.
+        assert!(s.read(Some("Shed")).await.is_err());
+        let enable = s
+            .enable_write_mode(on(None, tools::EnableWriteParams { minutes: None }))
+            .await
+            .unwrap_err();
+        assert!(enable.message.contains("answers as gitea"));
+        assert_eq!(s.shop(None).unwrap().elevation.minutes_remaining(), 0);
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_forge_that_matches_its_entry_is_checked_once() {
+        use crate::forgejo::tools::review_tests::stub;
+
+        let (probe, server) = stub(vec![
+            (200, serde_json::json!({ "version": "28.4.0" })),
+            (404, serde_json::Value::Null),
+        ]);
+        let file = format!(
+            "[forges.Shed]\nurl = \"{}\"\nplatform = \"gitea\"\nread_token_env = \"R\"\n",
+            probe.base_url()
+        );
+        let s = with_forges(named_forges(&file, Platform::Gitea, &[("R", "r")]).unwrap());
+        assert!(s.read(None).await.is_ok());
+        assert!(s.read(None).await.is_ok());
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    /// `forge_shop` sits beside each tool's own arguments in its schema, and the tools that do
+    /// not reach a forge do not take it.
+    #[test]
+    fn every_tool_that_reaches_a_forge_takes_forge_shop() {
+        let local = [
+            "list_forges",
+            "list_toolsets",
+            "enable_toolset",
+            "disable_toolset",
+            "reset_toolsets",
+        ];
+        for tool in ForgejoMcp::tool_router().list_all() {
+            let name = tool.name.as_ref();
+            let schema = serde_json::Value::Object((*tool.input_schema).clone());
+            assert_eq!(schema["type"], "object", "{name}");
+            let has = schema["properties"].get("forge_shop").is_some();
+            assert_eq!(has, !local.contains(&name), "{name}: {schema}");
+            let required = schema["required"].as_array().cloned().unwrap_or_default();
+            assert!(
+                !required.iter().any(|r| r == "forge_shop"),
+                "{name}: forge_shop is optional"
+            );
+        }
+        let get_repo = ForgejoMcp::tool_router().get("get_repo").cloned().unwrap();
+        let schema = serde_json::Value::Object((*get_repo.input_schema).clone());
+        for field in ["owner", "repo", "forge_shop"] {
+            assert!(
+                schema["properties"].get(field).is_some(),
+                "get_repo lost `{field}`: {schema}"
+            );
+        }
+        assert_eq!(schema["required"], serde_json::json!(["owner", "repo"]));
+    }
+
+    /// The wrapper must not change how a tool's own arguments are read.
+    #[test]
+    fn arguments_are_read_through_the_forge_wrapper() {
+        let parsed: OnForge<tools::RepoItemRef> = serde_json::from_value(serde_json::json!({
+            "forge_shop": "ManCave", "owner": "o", "repo": "r", "index": 7
+        }))
+        .unwrap();
+        assert_eq!(parsed.forge_shop.as_deref(), Some("ManCave"));
+        assert_eq!((parsed.args.owner.as_str(), parsed.args.index), ("o", 7));
+        let bare: OnForge<tools::RepoItemRef> =
+            serde_json::from_value(serde_json::json!({ "owner": "o", "repo": "r", "index": 7 }))
+                .unwrap();
+        assert!(bare.forge_shop.is_none());
     }
 
     #[test]
@@ -2172,7 +3501,12 @@ mod tests {
             .map(|t| t.name.into_owned())
             .collect();
         assert_eq!(listed.len(), 5 + 7 + toolsets::ALWAYS_LISTED.len());
-        for tool in ["whoami", "get_repo", "write_status", "enable_toolset"] {
+        for tool in [
+            "get_current_user",
+            "get_repo",
+            "get_write_status",
+            "enable_toolset",
+        ] {
             assert!(listed.iter().any(|t| t == tool), "{tool} missing");
         }
         assert!(!listed.iter().any(|t| t == "get_issue"));

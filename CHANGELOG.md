@@ -8,6 +8,48 @@ breaking-change slot.
 Design *rationale* for each release lives in [`SPECIFICATION.md`](SPECIFICATION.md) — this file
 records what changed, that one records why.
 
+## [0.30.0] — 2026-12-25
+
+### Added
+
+- **Forges: one server entry drives several instances.** With `FORGE_PLATFORM` (`forgejo` or
+  `gitea`) the server reads a forges file (`FORGES_FILE`, default
+  `~/.config/forgejo-mcp-rs/forges.toml`) and drives every forge of that platform in it. Each
+  forge has a name, a URL, a required `platform`, and the names of the environment variables
+  that hold its tokens; the file holds no secrets.
+- **`forge_shop` on every tool that reaches a forge**: the forge's name in the file. Optional
+  when the server drives one forge, required on every call when it drives several. A name the
+  server does not drive is refused with the names it does.
+- **`list_forges`** (always listed): the forges this server drives, with platform, write token
+  and write-mode state, and every forge in the file as a possible migration source or mirror
+  target. 82 tools.
+- **`source_shop` on `migrate_repo` and `target_shop` on `add_push_mirror`**: the credential
+  sent is the named forge's export or mirror token, and only when `clone_addr` or
+  `remote_address` is on that forge's host.
+- **A platform check**: on a forge's first use, a forge that answers as the other platform than
+  its entry declares is refused, and write mode will not open on it.
+
+### Changed
+
+- **Write mode is per forge.** `enable_write_mode` opens one forge; the others stay read-only.
+  `disable_write_mode` without `forge_shop` closes every forge. Replies carry `forge` beside
+  `instance`.
+- **Three tools renamed** to `verb_noun`: `whoami` → `get_current_user`, `version` →
+  `get_version`, `write_status` → `get_write_status`. Allow rules, prompts and scripts that name
+  the old tools need updating. `get_write_status` without `forge_shop` reports every forge.
+- **`flavor` is `platform`** in the output of `get_version`, `get_write_status` and
+  `enable_write_mode`.
+- With a forges file, saved toolsets are per platform (`toolsets-forgejo`, `toolsets-gitea`)
+  and the floor is read from `FORGE_TOOLSETS`; `migrate_repo`'s `authenticate` and
+  `auth_username` are refused in favour of `source_shop`; `FORGEJO_MIGRATE_TOKEN` and
+  `FORGEJO_MIRROR_TOKEN` are not read.
+
+### Deprecated
+
+- **Configuration through `FORGEJO_URL` and the `FORGEJO_TOKEN*` variables.** It still works, as
+  a single unnamed forge with its behaviour unchanged apart from the renames above, and logs a
+  warning at startup. It will be removed in a later 0.x release.
+
 ## [0.29.2] — 2026-12-25
 
 ### Fixed

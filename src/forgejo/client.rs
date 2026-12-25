@@ -2,7 +2,7 @@
 //!
 //! `forgejo-mcp-rs` only touches ~20 endpoints, so rather than depend on a third-party SDK we
 //! speak the documented Forgejo REST API directly. The transport — auth, JSON decoding,
-//! `X-Total-Count` — lives in [`crate::mcp_core::RestClient`]; [`Forge`] is a thin newtype over it that
+//! `X-Total-Count` — lives in [`crate::mcp_core::RestClient`]; [`ForgeClient`] is a thin newtype over it that
 //! adds just the endpoint methods. Every response is returned as raw JSON
 //! ([`serde_json::Value`]); the tool layer ([`crate::forgejo::tools`]) reshapes it.
 //!
@@ -17,7 +17,7 @@ use url::Url;
 pub use crate::mcp_core::ApiError as ForgeError;
 
 /// Forgejo REST API path prefix; joined onto the instance base URL. Gitea serves the same
-/// prefix — the two APIs are the same surface except where [`Flavor`] says otherwise.
+/// prefix — the two APIs are the same surface except where [`Platform`] says otherwise.
 const API_PREFIX: &str = "api/v1/";
 
 /// Forgejo's own API, beside the Gitea-compatible one: its version endpoint, relative to the
@@ -34,14 +34,14 @@ const FORGEJO_VERSION_PATH: &str = "api/forgejo/v1/version";
 /// mirrors, migration — is identical in path, method and response shape on both. So the flavor
 /// is consulted only by the Actions calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Flavor {
+pub enum Platform {
     /// Forgejo (and therefore Codeberg).
     Forgejo,
     /// Gitea.
     Gitea,
 }
 
-impl Flavor {
+impl Platform {
     /// Parses the `FORGEJO_FLAVOR` override. `auto` (or anything empty) means "detect".
     ///
     /// # Errors
@@ -67,7 +67,7 @@ impl Flavor {
     /// The marker proves Forgejo; its absence proves nothing. A Forgejo built without it
     /// reports a bare version: FreeBSD's `www/forgejo` package answered `17.0.4`, live on
     /// 25 December 2026, and was taken for Gitea through v0.29.1. So a `Gitea` answer here is
-    /// only "no marker", and [`Forge::flavor`] settles it by asking for Forgejo's own API.
+    /// only "no marker", and [`ForgeClient::flavor`] settles it by asking for Forgejo's own API.
     ///
     /// The major version is no signal either. Until v0.20.6 a major of 2 or more also meant
     /// Forgejo, because Gitea was still on 1.x; gitea.com then started reporting 29.0.0 and was
@@ -112,20 +112,20 @@ pub struct RunFilters {
 
 /// A thin Forgejo/Gitea REST client bound to one instance and one token.
 #[derive(Debug)]
-pub struct Forge {
+pub struct ForgeClient {
     rest: RestClient,
     /// Set from `FORGEJO_FLAVOR`; skips detection entirely when present.
-    forced_flavor: Option<Flavor>,
+    forced_flavor: Option<Platform>,
     /// Detection result, cached after the first Actions call. A lost race just means two
     /// `GET /version` requests, so a plain `OnceLock` beats an async-aware cell here.
-    detected_flavor: OnceLock<Flavor>,
+    detected_flavor: OnceLock<Platform>,
 }
 
-impl Forge {
+impl ForgeClient {
     /// Builds a client for `base_url` (e.g. `https://codeberg.org`) authenticating with `token`.
     ///
     /// The flavor is detected lazily, on the first call that needs it; use
-    /// [`Forge::with_forced_flavor`] to pin it instead.
+    /// [`ForgeClient::with_forced_flavor`] to pin it instead.
     ///
     /// # Errors
     /// Fails if the base URL can't be extended with the API path, or the HTTP client can't be
@@ -146,7 +146,7 @@ impl Forge {
 
     /// Pins the flavor, bypassing detection. `None` restores automatic detection.
     #[must_use]
-    pub fn with_forced_flavor(mut self, flavor: Option<Flavor>) -> Self {
+    pub fn with_forced_flavor(mut self, flavor: Option<Platform>) -> Self {
         self.forced_flavor = flavor;
         self
     }
@@ -158,7 +158,7 @@ impl Forge {
     /// elevation state and is exactly the tool you reach for when an instance is misbehaving,
     /// so it should not be the tool that blocks on a `GET /version` to that instance.
     #[must_use]
-    pub fn flavor_if_known(&self) -> Option<Flavor> {
+    pub fn flavor_if_known(&self) -> Option<Platform> {
         self.forced_flavor
             .or_else(|| self.detected_flavor.get().copied())
     }
@@ -170,11 +170,11 @@ impl Forge {
     /// whatever its version string looks like, and Gitea answers 404.
     ///
     /// Never fails, and caches only what it has established. An unreachable or unparseable
-    /// `GET /version` falls back to [`Flavor::Forgejo`], this server's historical assumption;
-    /// a second request that neither succeeds nor 404s falls back to [`Flavor::Gitea`], what
+    /// `GET /version` falls back to [`Platform::Forgejo`], this server's historical assumption;
+    /// a second request that neither succeeds nor 404s falls back to [`Platform::Gitea`], what
     /// the version string alone suggests. Neither guess is cached, so a later call retries
     /// rather than living with one made during an outage.
-    pub async fn flavor(&self) -> Flavor {
+    pub async fn flavor(&self) -> Platform {
         if let Some(flavor) = self.forced_flavor {
             return flavor;
         }
@@ -182,22 +182,39 @@ impl Forge {
             return *flavor;
         }
         let Ok(value) = self.server_version().await else {
-            return Flavor::Forgejo;
+            return Platform::Forgejo;
         };
         let Some(version) = value.get("version").and_then(Value::as_str) else {
-            return Flavor::Forgejo;
+            return Platform::Forgejo;
         };
-        let flavor = match Flavor::classify(version) {
-            Flavor::Forgejo => Flavor::Forgejo,
-            Flavor::Gitea => match self.has_forgejo_api().await {
-                Some(true) => Flavor::Forgejo,
-                Some(false) => Flavor::Gitea,
-                None => return Flavor::Gitea,
+        let flavor = match Platform::classify(version) {
+            Platform::Forgejo => Platform::Forgejo,
+            Platform::Gitea => match self.has_forgejo_api().await {
+                Some(true) => Platform::Forgejo,
+                Some(false) => Platform::Gitea,
+                None => return Platform::Gitea,
             },
         };
         let _ = self.detected_flavor.set(flavor);
         tracing::debug!(target: "forgejo_mcp.flavor", flavor = flavor.as_str(), "detected instance flavor");
         flavor
+    }
+
+    /// What the instance itself answers as, ignoring any pinned platform: `None` when its
+    /// answers settle nothing. For checking a declared platform against the forge.
+    pub async fn probe_platform(&self) -> Option<Platform> {
+        let value = self.server_version().await.ok()?;
+        let version = value.get("version").and_then(Value::as_str)?;
+        match Platform::classify(version) {
+            Platform::Forgejo => Some(Platform::Forgejo),
+            Platform::Gitea => self.has_forgejo_api().await.map(|yes| {
+                if yes {
+                    Platform::Forgejo
+                } else {
+                    Platform::Gitea
+                }
+            }),
+        }
     }
 
     /// Whether the instance serves Forgejo's own API: `Some(true)` when
@@ -591,7 +608,7 @@ impl Forge {
     ///
     /// Entries carry per-file counts (`additions` / `deletions` / `changes`) and, on a rename,
     /// `previous_filename` — but **not** the hunks themselves; Forgejo omits the `patch` field
-    /// that GitHub's equivalent returns. Use [`Forge::get_pull_request_diff`] for the content.
+    /// that GitHub's equivalent returns. Use [`ForgeClient::get_pull_request_diff`] for the content.
     pub async fn list_pull_request_files(
         &self,
         owner: &str,
@@ -759,7 +776,7 @@ impl Forge {
     /// `PATCH /repos/{owner}/{repo}/issues/{index}` — edit an issue (or a pull request's issue
     /// half: title, body, state, assignees, milestone). The body is a partial `EditIssueOption`;
     /// only the fields present change. Labels are not part of it — see
-    /// [`Forge::replace_issue_labels`].
+    /// [`ForgeClient::replace_issue_labels`].
     pub async fn edit_issue(
         &self,
         owner: &str,
@@ -1063,7 +1080,7 @@ impl Forge {
     /// The file goes in an `attachment` form
     /// part and the published filename in the `name` query parameter. Forgejo keeps same-named
     /// assets side by side rather than replacing, so a caller re-running a release should delete
-    /// the old one first via [`Forge::delete_release_asset`].
+    /// the old one first via [`ForgeClient::delete_release_asset`].
     pub async fn upload_release_asset(
         &self,
         owner: &str,
@@ -1120,7 +1137,7 @@ impl Forge {
 
     /// `GET …/assets/{attachment_id}` under an issue, a comment or a release — one attachment's
     /// metadata (`Attachment`: id, name, size, uuid, `browser_download_url`). Not its bytes;
-    /// [`Forge::download_attachment`] has those.
+    /// [`ForgeClient::download_attachment`] has those.
     pub async fn get_attachment(
         &self,
         owner: &str,
@@ -1145,7 +1162,7 @@ impl Forge {
     ///
     /// A web route, not an API one: the API only describes attachments. Both forges accept the
     /// API token on it, so private repositories' attachments come down too. The `uuid` comes
-    /// from [`Forge::get_attachment`] and is checked to be one before it goes into a path.
+    /// from [`ForgeClient::get_attachment`] and is checked to be one before it goes into a path.
     pub async fn download_attachment(
         &self,
         uuid: &str,
@@ -1180,7 +1197,7 @@ impl Forge {
 
     /// `GET /repos/{owner}/{repo}/labels` — the repository's own labels (paged). An
     /// organization's labels, which its repositories can use too, are not among them; see
-    /// [`Forge::list_org_labels`].
+    /// [`ForgeClient::list_org_labels`].
     pub async fn list_labels(
         &self,
         owner: &str,
@@ -1421,8 +1438,8 @@ impl Forge {
         run_id: i64,
     ) -> Result<Value, ForgeError> {
         let query = match self.flavor().await {
-            Flavor::Forgejo => Vec::new(),
-            Flavor::Gitea => paging(None, Some(50)),
+            Platform::Forgejo => Vec::new(),
+            Platform::Gitea => paging(None, Some(50)),
         };
         self.rest
             .get(
@@ -1535,11 +1552,17 @@ pub enum AttachmentHolder {
 /// Builds the rerun path, per flavor. The whole-run path is the same on both; a single job is
 /// addressed on its own by Forgejo but under its run by Gitea, so a Forgejo job rerun never uses
 /// `run_id`.
-fn rerun_path(flavor: Flavor, owner: &str, repo: &str, run_id: i64, job_id: Option<i64>) -> String {
+fn rerun_path(
+    flavor: Platform,
+    owner: &str,
+    repo: &str,
+    run_id: i64,
+    job_id: Option<i64>,
+) -> String {
     match (flavor, job_id) {
         (_, None) => format!("repos/{owner}/{repo}/actions/runs/{run_id}/rerun"),
-        (Flavor::Forgejo, Some(job)) => format!("repos/{owner}/{repo}/actions/jobs/{job}/rerun"),
-        (Flavor::Gitea, Some(job)) => {
+        (Platform::Forgejo, Some(job)) => format!("repos/{owner}/{repo}/actions/jobs/{job}/rerun"),
+        (Platform::Gitea, Some(job)) => {
             format!("repos/{owner}/{repo}/actions/runs/{run_id}/jobs/{job}/rerun")
         }
     }
@@ -1648,10 +1671,10 @@ pub struct PullMerge<'a> {
 /// that both forges once shared, and Gitea has since given them JSON names. Go's decoder matches
 /// keys case-insensitively, which would forgive `Do`/`do`, but not `MergeTitleField` against
 /// `merge_title_field`: a title sent in the wrong spelling would be dropped without an error.
-fn merge_body(flavor: Flavor, merge: &PullMerge<'_>) -> Value {
+fn merge_body(flavor: Platform, merge: &PullMerge<'_>) -> Value {
     let (style, title, message) = match flavor {
-        Flavor::Forgejo => ("Do", "MergeTitleField", "MergeMessageField"),
-        Flavor::Gitea => ("do", "merge_title_field", "merge_message_field"),
+        Platform::Forgejo => ("Do", "MergeTitleField", "MergeMessageField"),
+        Platform::Gitea => ("do", "merge_title_field", "merge_message_field"),
     };
     let mut body = serde_json::Map::new();
     body.insert(style.to_owned(), Value::String(merge.style.to_owned()));
@@ -1722,7 +1745,7 @@ pub fn encode_repo_path(path: &str) -> Result<String, String> {
 /// flavor's own spelling is sent, and a head filter is not sent to Gitea at all — the tool layer
 /// applies it there, and checks the answer on every forge, since Forgejo before 16 has neither.
 fn pull_list_query(
-    flavor: Flavor,
+    flavor: Platform,
     filters: &PullFilters<'_>,
     page: Option<u32>,
     limit: Option<u32>,
@@ -1733,12 +1756,12 @@ fn pull_list_query(
     }
     if let Some(base) = filters.base {
         let key = match flavor {
-            Flavor::Forgejo => "base",
-            Flavor::Gitea => "base_branch",
+            Platform::Forgejo => "base",
+            Platform::Gitea => "base_branch",
         };
         query.push((key, base.to_owned()));
     }
-    if let (Flavor::Forgejo, Some(head)) = (flavor, filters.head) {
+    if let (Platform::Forgejo, Some(head)) = (flavor, filters.head) {
         query.push(("head", head.to_owned()));
     }
     if let Some(sort) = filters.sort {
@@ -1769,7 +1792,7 @@ fn pull_list_query(
 /// for `limit=3`, and for `forgejo/forgejo`, with 210,515 runs, a `504` from Codeberg's gateway
 /// after 30 seconds. Probed on 24 October 2026; no other listing tried behaves this way.
 fn run_list_request(
-    flavor: Flavor,
+    flavor: Platform,
     owner: &str,
     repo: &str,
     filters: &RunFilters,
@@ -1788,7 +1811,7 @@ fn run_list_request(
     }
 
     let path = match flavor {
-        Flavor::Forgejo => {
+        Platform::Forgejo => {
             if let Some(git_ref) = &filters.git_ref {
                 query.push(("ref", git_ref.clone()));
             }
@@ -1797,7 +1820,7 @@ fn run_list_request(
             }
             format!("repos/{owner}/{repo}/actions/runs")
         }
-        Flavor::Gitea => {
+        Platform::Gitea => {
             if let Some(git_ref) = &filters.git_ref {
                 query.push(("branch", strip_ref_prefix(git_ref).to_owned()));
             }
@@ -1827,13 +1850,13 @@ fn strip_ref_prefix(git_ref: &str) -> &str {
 /// created instead of an empty `204`. Gitea rejects unknown body fields on this endpoint, so
 /// it must be omitted there.
 fn dispatch_body(
-    flavor: Flavor,
+    flavor: Platform,
     git_ref: &str,
     inputs: Option<serde_json::Map<String, Value>>,
 ) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("ref".to_owned(), Value::String(git_ref.to_owned()));
-    if flavor == Flavor::Forgejo {
+    if flavor == Platform::Forgejo {
         body.insert("return_run_info".to_owned(), Value::Bool(true));
     }
     if let Some(inputs) = inputs {
@@ -1908,7 +1931,7 @@ mod tests {
             head_sha: Some("abc"),
         };
         assert_eq!(
-            merge_body(Flavor::Forgejo, &merge),
+            merge_body(Platform::Forgejo, &merge),
             serde_json::json!({
                 "Do": "squash",
                 "MergeTitleField": "t",
@@ -1918,7 +1941,7 @@ mod tests {
             })
         );
         assert_eq!(
-            merge_body(Flavor::Gitea, &merge),
+            merge_body(Platform::Gitea, &merge),
             serde_json::json!({
                 "do": "squash",
                 "merge_title_field": "t",
@@ -1939,7 +1962,7 @@ mod tests {
             head_sha: None,
         };
         assert_eq!(
-            merge_body(Flavor::Forgejo, &merge),
+            merge_body(Platform::Forgejo, &merge),
             serde_json::json!({ "Do": "merge" })
         );
     }
@@ -1952,44 +1975,59 @@ mod tests {
 
     #[test]
     fn live_version_strings_classify_correctly() {
-        assert_eq!(Flavor::classify(CODEBERG), Flavor::Forgejo);
-        assert_eq!(Flavor::classify(GITEA_COM), Flavor::Gitea);
-        assert_eq!(Flavor::classify(GITEA_COM_1X), Flavor::Gitea);
+        assert_eq!(Platform::classify(CODEBERG), Platform::Forgejo);
+        assert_eq!(Platform::classify(GITEA_COM), Platform::Gitea);
+        assert_eq!(Platform::classify(GITEA_COM_1X), Platform::Gitea);
     }
 
     #[test]
     fn the_gitea_compatibility_marker_means_forgejo_not_gitea() {
         // The counter-intuitive case the heuristic exists for: Forgejo names Gitea in its own
         // version string, and Gitea never does.
-        assert_eq!(Flavor::classify("7.0.4+0-gitea-1.22.0"), Flavor::Forgejo);
-        assert_eq!(Flavor::classify("1.21.11-0-gitea-1.21.11"), Flavor::Forgejo);
+        assert_eq!(
+            Platform::classify("7.0.4+0-gitea-1.22.0"),
+            Platform::Forgejo
+        );
+        assert_eq!(
+            Platform::classify("1.21.11-0-gitea-1.21.11"),
+            Platform::Forgejo
+        );
         // A Gitea dev build's git hash starts with `g` but never spells `gitea-`.
-        assert_eq!(Flavor::classify("1.24.0+dev-77-g0f2a1b3c4d"), Flavor::Gitea);
+        assert_eq!(
+            Platform::classify("1.24.0+dev-77-g0f2a1b3c4d"),
+            Platform::Gitea
+        );
     }
 
     #[test]
     fn without_the_marker_the_version_string_decides_nothing() {
         // Gitea left the 1.x line (gitea.com reports 29.0.0), so a high major is no longer
         // Forgejo: only the marker is.
-        assert_eq!(Flavor::classify("29.0.0"), Flavor::Gitea);
-        assert_eq!(Flavor::classify("16.0.0"), Flavor::Gitea);
-        assert_eq!(Flavor::classify("1.22.3"), Flavor::Gitea);
-        // Unparseable: no marker either. `Forge::flavor` asks Forgejo's own API before it
+        assert_eq!(Platform::classify("29.0.0"), Platform::Gitea);
+        assert_eq!(Platform::classify("16.0.0"), Platform::Gitea);
+        assert_eq!(Platform::classify("1.22.3"), Platform::Gitea);
+        // Unparseable: no marker either. `ForgeClient::flavor` asks Forgejo's own API before it
         // settles on Gitea for any of these.
-        assert_eq!(Flavor::classify(""), Flavor::Gitea);
+        assert_eq!(Platform::classify(""), Platform::Gitea);
     }
 
     #[test]
     fn the_flavor_override_accepts_the_documented_values_only() {
-        assert_eq!(Flavor::parse_override("auto"), Ok(None));
-        assert_eq!(Flavor::parse_override(""), Ok(None));
-        assert_eq!(Flavor::parse_override(" Gitea "), Ok(Some(Flavor::Gitea)));
-        assert_eq!(Flavor::parse_override("FORGEJO"), Ok(Some(Flavor::Forgejo)));
+        assert_eq!(Platform::parse_override("auto"), Ok(None));
+        assert_eq!(Platform::parse_override(""), Ok(None));
         assert_eq!(
-            Flavor::parse_override("codeberg"),
-            Ok(Some(Flavor::Forgejo))
+            Platform::parse_override(" Gitea "),
+            Ok(Some(Platform::Gitea))
         );
-        assert_eq!(Flavor::parse_override("github"), Err("github".to_owned()));
+        assert_eq!(
+            Platform::parse_override("FORGEJO"),
+            Ok(Some(Platform::Forgejo))
+        );
+        assert_eq!(
+            Platform::parse_override("codeberg"),
+            Ok(Some(Platform::Forgejo))
+        );
+        assert_eq!(Platform::parse_override("github"), Err("github".to_owned()));
     }
 
     /// Filters exercising every field, so each flavor's translation is visible in full.
@@ -2005,7 +2043,7 @@ mod tests {
 
     #[test]
     fn forgejo_filters_go_on_the_query_of_the_plain_runs_path() {
-        let (path, query) = run_list_request(Flavor::Forgejo, "o", "r", &all_filters(), 2, 10);
+        let (path, query) = run_list_request(Platform::Forgejo, "o", "r", &all_filters(), 2, 10);
         assert_eq!(path, "repos/o/r/actions/runs");
         assert_eq!(
             query,
@@ -2023,7 +2061,7 @@ mod tests {
 
     #[test]
     fn gitea_moves_the_workflow_into_the_path_and_renames_ref_to_branch() {
-        let (path, query) = run_list_request(Flavor::Gitea, "o", "r", &all_filters(), 2, 10);
+        let (path, query) = run_list_request(Platform::Gitea, "o", "r", &all_filters(), 2, 10);
         assert_eq!(path, "repos/o/r/actions/workflows/ci.yml/runs");
         assert_eq!(
             query,
@@ -2052,7 +2090,7 @@ mod tests {
             status: Some("failure".to_owned()),
             ..RunFilters::default()
         };
-        let (path, query) = run_list_request(Flavor::Gitea, "o", "r", &filters, 1, 30);
+        let (path, query) = run_list_request(Platform::Gitea, "o", "r", &filters, 1, 30);
         assert_eq!(path, "repos/o/r/actions/runs");
         assert_eq!(
             query,
@@ -2074,7 +2112,7 @@ mod tests {
             poster: None,
         };
         assert_eq!(
-            pull_list_query(Flavor::Forgejo, &filters, None, None),
+            pull_list_query(Platform::Forgejo, &filters, None, None),
             vec![
                 ("state", "open".to_owned()),
                 ("base", "main".to_owned()),
@@ -2084,7 +2122,7 @@ mod tests {
         // Gitea has no head filter and spells base differently; `head` would be ignored, so it
         // is not sent.
         assert_eq!(
-            pull_list_query(Flavor::Gitea, &filters, Some(1), Some(50)),
+            pull_list_query(Platform::Gitea, &filters, Some(1), Some(50)),
             vec![
                 ("page", "1".to_owned()),
                 ("limit", "50".to_owned()),
@@ -2103,7 +2141,7 @@ mod tests {
             sort: Some("oldest"),
             poster: Some("brechanbech"),
         };
-        for flavor in [Flavor::Forgejo, Flavor::Gitea] {
+        for flavor in [Platform::Forgejo, Platform::Gitea] {
             assert_eq!(
                 pull_list_query(flavor, &filters, None, None),
                 vec![
@@ -2149,14 +2187,14 @@ mod tests {
 
     #[test]
     fn only_forgejo_gets_the_return_run_info_extension() {
-        let forgejo = dispatch_body(Flavor::Forgejo, "main", None);
+        let forgejo = dispatch_body(Platform::Forgejo, "main", None);
         assert_eq!(
             forgejo,
             serde_json::json!({ "ref": "main", "return_run_info": true })
         );
 
         // Gitea rejects the unknown field, so the body is just the ref.
-        let gitea = dispatch_body(Flavor::Gitea, "main", None);
+        let gitea = dispatch_body(Platform::Gitea, "main", None);
         assert_eq!(gitea, serde_json::json!({ "ref": "main" }));
     }
 
@@ -2166,7 +2204,7 @@ mod tests {
             .as_object()
             .cloned()
             .unwrap();
-        for flavor in [Flavor::Forgejo, Flavor::Gitea] {
+        for flavor in [Platform::Forgejo, Platform::Gitea] {
             let body = dispatch_body(flavor, "main", Some(inputs.clone()));
             assert_eq!(body["inputs"]["level"], "debug");
             assert_eq!(body["ref"], "main");
@@ -2175,7 +2213,7 @@ mod tests {
 
     #[test]
     fn a_job_rerun_is_addressed_per_flavor_and_a_run_rerun_is_not() {
-        for flavor in [Flavor::Forgejo, Flavor::Gitea] {
+        for flavor in [Platform::Forgejo, Platform::Gitea] {
             assert_eq!(
                 rerun_path(flavor, "o", "r", 7, None),
                 "repos/o/r/actions/runs/7/rerun"
@@ -2183,11 +2221,11 @@ mod tests {
         }
         // Forgejo addresses a job on its own; Gitea nests it under its run.
         assert_eq!(
-            rerun_path(Flavor::Forgejo, "o", "r", 7, Some(9)),
+            rerun_path(Platform::Forgejo, "o", "r", 7, Some(9)),
             "repos/o/r/actions/jobs/9/rerun"
         );
         assert_eq!(
-            rerun_path(Flavor::Gitea, "o", "r", 7, Some(9)),
+            rerun_path(Platform::Gitea, "o", "r", 7, Some(9)),
             "repos/o/r/actions/runs/7/jobs/9/rerun"
         );
     }
@@ -2195,11 +2233,11 @@ mod tests {
     #[tokio::test]
     async fn a_pinned_flavor_skips_detection_entirely() {
         let url = Url::parse("https://example.invalid").unwrap();
-        let forge = Forge::new(&url, "t")
+        let forge = ForgeClient::new(&url, "t")
             .unwrap()
-            .with_forced_flavor(Some(Flavor::Gitea));
+            .with_forced_flavor(Some(Platform::Gitea));
         // No network: the pinned value is returned without a `GET /version`, which would
         // otherwise fail against this unresolvable host.
-        assert_eq!(forge.flavor().await, Flavor::Gitea);
+        assert_eq!(forge.flavor().await, Platform::Gitea);
     }
 }

@@ -17,7 +17,7 @@ Forgejo/Gitea REST API.
 > `create_or_update_file`, `delete_file`, `delete_repo`, `migrate_repo`, push-mirror
 > management, `dispatch_workflow`, `cancel_workflow_run` and `rerun_workflow`) gated behind a separate write token and a deliberate,
 > time-boxed **write mode**. The tools come in **toolsets** listed as a task needs them (since
-> v0.28), starting with 19 of the 81. See [`SPECIFICATION.md`](SPECIFICATION.md) for the full
+> v0.28), starting with 20 of the 82. See [`SPECIFICATION.md`](SPECIFICATION.md) for the full
 > design.
 
 It speaks the Forgejo REST API directly through a small, in-house client (`src/forgejo/client.rs`,
@@ -54,19 +54,27 @@ MCP client at the new path.
 
 ## Configure
 
-The server is configured by environment variables:
+The server is configured by environment variables. There are two set-ups:
+
+- **A forges file**, with one server entry per platform driving any number of forges. This is
+  the one to use; see [Several forges from one entry](#several-forges-from-one-entry).
+- **A single instance per entry**, through `FORGEJO_URL` and the `FORGEJO_TOKEN*` variables.
+  This is the original set-up, deprecated since v0.30.0 and still working.
+
+The table lists the single-instance variables. Those marked *both* apply to either set-up; the
+rest are replaced by the forges file and are not read when `FORGE_PLATFORM` is set.
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `FORGEJO_TOKEN_READ_ONLY` | **yes** | — | Read token (or `FORGEJO_TOKEN`). **Read-only scopes are enough.** |
 | `FORGEJO_TOKEN_WRITE` | no | — | Write/delete-scoped token. **Providing it enables the write tools**; omit it for a pure read-only server. |
-| `FORGEJO_WRITE_MINUTES` | no | `10` | Default write-mode window (minutes, max 60). |
+| `FORGEJO_WRITE_MINUTES` | no | `10` | *Both.* Default write-mode window (minutes, max 60). |
 | `FORGEJO_MIRROR_TOKEN` | no | — | Credential `add_push_mirror` sends as the remote's password (e.g. a GitHub PAT). Kept out of the conversation — never passed as a tool argument. Omit if you only use `use_ssh=true` mirrors. |
 | `FORGEJO_MIGRATE_TOKEN` | no | — | Credential `migrate_repo` sends to the **source** instance it reads from. Also never passed as a tool argument. Kept separate from `FORGEJO_MIRROR_TOKEN` on purpose — that one authenticates to a push *target*, so sharing a variable would send a credential to a host it was never issued for. Omit if you only migrate public repos. |
-| `FORGEJO_UPLOAD_ROOT` | no | — | Directory for local issue, comment and release attachments. **Uploading is disabled while this is unset** — see [Release assets](#release-assets). |
-| `FORGEJO_UPLOAD_MAX_MB` | no | `100` | Ceiling on one uploaded asset (MiB). The file is read into memory to be sent. |
-| `FORGEJO_DOWNLOAD_ROOT` | no | — | Directory `download_attachment` saves files under. Images and short text come back inline without it; **saving anything else is disabled while this is unset** — see [Downloading attachments](#downloading-attachments). |
-| `FORGEJO_DOWNLOAD_MAX_MB` | no | `100` | Ceiling on one saved download (MiB). The file is held in memory before it is written. |
+| `FORGEJO_UPLOAD_ROOT` | no | — | *Both.* Directory for local issue, comment and release attachments. **Uploading is disabled while this is unset** — see [Release assets](#release-assets). |
+| `FORGEJO_UPLOAD_MAX_MB` | no | `100` | *Both.* Ceiling on one uploaded asset (MiB). The file is read into memory to be sent. |
+| `FORGEJO_DOWNLOAD_ROOT` | no | — | *Both.* Directory `download_attachment` saves files under. Images and short text come back inline without it; **saving anything else is disabled while this is unset** — see [Downloading attachments](#downloading-attachments). |
+| `FORGEJO_DOWNLOAD_MAX_MB` | no | `100` | *Both.* Ceiling on one saved download (MiB). The file is held in memory before it is written. |
 | `FORGEJO_TOOLSETS` | no | `account,repositories` | The toolsets listed at the start, comma-separated, or `all`. An unknown name stops startup. See [Toolsets](#toolsets-always-listed). |
 | `FORGEJO_URL` | no | `https://codeberg.org` | Instance base URL. |
 | `FORGEJO_FLAVOR` | no | `auto` | `forgejo`, `gitea`, or `auto` to detect from the instance version. Only the Actions (CI) tools consult it — see [Forgejo and Gitea](#forgejo-and-gitea). |
@@ -85,6 +93,61 @@ reusing the write token for reads.
 > above — in particular the repo-admin scope for the push-mirror tools, which otherwise return
 > `403`. Scope the token to every repo you intend to reach.
 
+### Several forges from one entry
+
+One server entry can drive every forge of one platform. Set `FORGE_PLATFORM` to `forgejo` or
+`gitea`, and list the forges in `~/.config/forgejo-mcp-rs/forges.toml` (or wherever
+`FORGES_FILE` points):
+
+```toml
+[forges.Codeberg]
+url = "https://codeberg.org"
+platform = "forgejo"
+read_token_env = "CODEBERG_READ"
+write_token_env = "CODEBERG_WRITE"
+
+[forges.ManCave]
+url = "https://forge.mancave.example"
+platform = "forgejo"
+read_token_env = "MANCAVE_READ"
+write_token_env = "MANCAVE_WRITE"
+export_token_env = "MANCAVE_EXPORT"
+
+[forges.GiteaCom]
+url = "https://gitea.com"
+platform = "gitea"
+read_token_env = "GITEACOM_READ"
+
+[forges.GitHub]
+url = "https://github.com"
+platform = "github"
+mirror_token_env = "GITHUB_MIRROR"
+```
+
+The file holds no secrets: each token is named by the environment variable that holds it, set
+in the server entry's `env` block or inherited from the shell. With this file an entry with
+`FORGE_PLATFORM=forgejo` drives Codeberg and ManCave, and one with `FORGE_PLATFORM=gitea` drives
+GiteaCom. Two entries, one per platform, cover any number of forges; adding a forge means adding
+it to the file. GitHub is driven by neither and is there only to be named as a push-mirror
+target.
+
+- **`forge_shop`** — every tool that reaches a forge takes it: the forge's name in the file.
+  With one forge it may be left out. With several it is required on every call, reads included,
+  so nothing lands on a forge by default. `list_forges` shows the names.
+- **Write mode is per forge.** `enable_write_mode` on ManCave leaves Codeberg read-only, and
+  every reply names the forge and its URL.
+- **`platform` is required**, and checked: a forge declared `gitea` that answers as Forgejo is
+  refused, rather than sent the other platform's requests.
+- **Credentials for another host are bound to it.** `migrate_repo` takes `source_shop` and sends
+  that forge's export token only if `clone_addr` is on its host; `add_push_mirror` takes
+  `target_shop` and sends that forge's mirror token only if `remote_address` is on its host.
+- **Toolsets** are saved per platform (`toolsets-forgejo`, `toolsets-gitea`), and the floor is
+  `FORGE_TOOLSETS`.
+
+Without `FORGE_PLATFORM` the server runs as before, from the `FORGEJO_*` variables below, as a
+single unnamed forge that takes no `forge_shop`. That configuration is deprecated and logs a
+warning at startup; it will be removed in a later 0.x release, announced here first.
+
 ### Forgejo and Gitea
 
 Forgejo began as a Gitea fork, and the REST surface is still very nearly the same one. Of the
@@ -97,6 +160,10 @@ The flavor is detected once, lazily: from the instance's `GET /version`, and whe
 string does not carry Forgejo's `gitea-` marker, from whether the instance serves Forgejo's
 own API (`/api/forgejo/v1/version`, which Gitea answers with a 404). Set `FORGEJO_FLAVOR` to
 `forgejo` or `gitea` to pin it if the detection ever guesses wrong on your instance.
+
+With a [forges file](#several-forges-from-one-entry) nothing is guessed: each forge's
+`platform` is written in the file, and the same detection runs once as a check. A forge that
+answers as the other platform is refused. Tool output calls this the `platform`.
 
 > The detection reads oddly on purpose: **Forgejo names Gitea in its own version string**
 > (Codeberg reports `16.0.0-dev-785-465b60ef+gitea-1.22.0`) to advertise API compatibility,
@@ -139,22 +206,34 @@ repositories. `get_workflow_run` answers in the same normalized shape as `list_w
 The server is **read-only by default.** `create_repo` / `edit_repo` / `delete_repo` work only when (a)
 `FORGEJO_TOKEN_WRITE` is configured **and** (b) you've deliberately entered **write mode** via
 `enable_write_mode` — a time-boxed elevation (default 10 min, max 60) that slides forward on
-each write and auto-reverts. `write_status` reports the state; `delete_repo` also requires a
+each write and auto-reverts. `get_write_status` reports the state; `delete_repo` also requires a
 `confirm` argument equal to `"owner/repo"`.
 
-`enable_write_mode`, `disable_write_mode` and `write_status` all report the `instance` they
+`enable_write_mode`, `disable_write_mode` and `get_write_status` all report the `instance` they
 apply to, and the elevation note names it in prose, so the announcement reads "write mode is
 active on `https://gitea.com/`" rather than a bare "write mode is on". That matters once you
 run **more than one of these servers at once** — a Codeberg one and a Gitea one, say — where
 each has its own independent write mode and an unqualified warning tells you nothing about
-which forge is now writable. `write_status` deliberately never calls the instance, so its
-`flavor` is `null` until something else has detected it. See [`SPECIFICATION.md`](SPECIFICATION.md#write-mode-deliberate-time-boxed-elevation)
+which forge is now writable. `get_write_status` deliberately never calls the instance, so its
+`platform` is `null` until something else has detected it.
+
+With a [forges file](#several-forges-from-one-entry), write mode is **per forge**: one entry
+drives several forges, `enable_write_mode` takes `forge_shop` and opens that forge alone, and
+the replies carry `forge` beside `instance` ("write mode is active on ManCave
+(`https://forge.mancave.example/`)"). `disable_write_mode` without `forge_shop` closes every
+forge, and `get_write_status` without it reports them all. See [`SPECIFICATION.md`](SPECIFICATION.md#write-mode-deliberate-time-boxed-elevation)
 for the full design.
 
 ### Migration source token (optional)
 
 Only needed if you'll use [`migrate_repo`](#moving-a-repo-between-instances) against a
 **private** source. Public sources need no credential — skip this entirely.
+
+With a [forges file](#several-forges-from-one-entry) the token belongs to the source forge:
+name the variable that holds it as that forge's `export_token_env`, set the variable on the
+entry for the **destination** platform, and call `migrate_repo` with `source_shop` naming the
+source forge. The token is sent only when `clone_addr` is on that forge's host. Steps 1 and 2
+below and the warning after them apply unchanged; steps 3 and 4 are the single-instance way.
 
 Note the direction: every other variable here authenticates to *your* instance
 (`FORGEJO_URL`). `FORGEJO_MIGRATE_TOKEN` authenticates to a **different** instance — the one
@@ -183,6 +262,22 @@ you're copying *from*.
 > one-shot migration unless you actually want an ongoing pull mirror.
 
 ### Wire it into Claude Code
+
+With a [forges file](#several-forges-from-one-entry), one entry per platform:
+
+```sh
+claude mcp add --scope user forgejo /path/to/target/release/forgejo-mcp-rs \
+  --env FORGE_PLATFORM=forgejo \
+  --env CODEBERG_READ=your_read_token_here \
+  --env MANCAVE_READ=your_other_read_token_here
+# add each forge's write token (CODEBERG_WRITE=…) only if you want the (gated) write tools
+# add a source forge's export token (GITEACOM_EXPORT=…) only to migrate from a *private* repo there
+```
+
+The variable names are whatever the forges file gives. A second entry with
+`FORGE_PLATFORM=gitea` drives the Gitea forges in the same file.
+
+Or, the single-instance way (deprecated):
 
 ```sh
 claude mcp add --scope user forgejo /path/to/target/release/forgejo-mcp-rs \
@@ -229,7 +324,7 @@ names the toolset its tools belong to.
 
 ### Toolsets (always listed)
 
-The 81 tools come in nine toolsets, and the server lists only the sets that are on. By default
+The 82 tools come in nine toolsets, and the server lists only the sets that are on. By default
 that is `account` and `repositories`, plus the write-mode and toolset switches: 19 tools, about
 22 KB of listing instead of about 103 KB. When a task needs a tool from a set that is off, the
 model finds it with `list_toolsets`, switches the set on with `enable_toolset` and tells you;
@@ -256,8 +351,8 @@ Switching a set on grants nothing: its write tools still need the write token an
 
 | Tool |  | Notes |
 |---|---|---|
-| `whoami` | read | The authenticated user (verifies the token) |
-| `version` | read | This MCP server's version, the connected instance's version, and its `flavor` (`forgejo` or `gitea`) |
+| `get_current_user` | read | The authenticated user (verifies the token) |
+| `get_version` | read | This MCP server's version, the connected instance's version, and its `platform` (`forgejo` or `gitea`) |
 | `list_orgs` | read | Organizations you belong to |
 | `list_notifications` | read | Your notification threads, slimmed (`all=true` for read+unread) |
 | `list_keys` | read | An account's SSH and GPG keys (omit `username` for yourself). `verified` decides whether a signature can verify at all — but **Gitea omits the field on SSH keys**, so absent means unreported, not unverified. GPG entries carry the addresses the key covers and whether each is activated |
@@ -266,7 +361,8 @@ Switching a set on grants nothing: its write tools still need the write token an
 
 | Tool |  | Notes |
 |---|---|---|
-| `write_status` | read | Report write-mode state (token configured? active? minutes left?) |
+| `list_forges` | read | The forges this server drives, and every forge in the forges file as a migration source or mirror target |
+| `get_write_status` | read | Report write-mode state for one forge, or all (token configured? active? minutes left?) |
 | `enable_write_mode` / `disable_write_mode` |  | Enter/leave the time-boxed write mode |
 
 ### Repositories (`repositories`)

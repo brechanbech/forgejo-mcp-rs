@@ -1,4 +1,4 @@
-//! Tool implementations — thin wrappers over the in-house [`Forge`] REST client.
+//! Tool implementations — thin wrappers over the in-house [`ForgeClient`] REST client.
 //!
 //! Each function maps a Forgejo API call to a [`CallToolResult`]. The server's `#[tool]`
 //! methods in [`crate::forgejo::server`] delegate here, so that file reads as an index of the
@@ -21,11 +21,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::client::{
-    Flavor, Forge, ForgeError, IssueFilters, PullFilters, PullMerge, RunFilters, encode_repo_path,
+    ForgeClient, ForgeError, IssueFilters, Platform, PullFilters, PullMerge, RunFilters,
+    encode_repo_path,
 };
 
 /// Returns the authenticated user — proof the token works.
-pub async fn whoami(forge: &Forge) -> Result<CallToolResult, McpError> {
+pub async fn whoami(forge: &ForgeClient) -> Result<CallToolResult, McpError> {
     let user = forge.user_get_current().await.map_err(to_mcp)?;
     json_result(&user)
 }
@@ -36,7 +37,7 @@ pub async fn whoami(forge: &Forge) -> Result<CallToolResult, McpError> {
 /// The MCP-server version is compiled in (no network), so it's reported even if the instance
 /// call fails — in which case `instance_version` carries the error text instead of a version
 /// string, and `flavor` falls back to `forgejo`.
-pub async fn version(forge: &Forge) -> Result<CallToolResult, McpError> {
+pub async fn version(forge: &ForgeClient) -> Result<CallToolResult, McpError> {
     let mcp_server = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
     let instance = match forge.server_version().await {
         Ok(value) => value
@@ -48,7 +49,7 @@ pub async fn version(forge: &Forge) -> Result<CallToolResult, McpError> {
     json_result(&serde_json::json!({
         "mcp_server": mcp_server,
         "instance_version": instance,
-        "flavor": forge.flavor().await.as_str(),
+        "platform": forge.flavor().await.as_str(),
         "url": forge.base_url(),
     }))
 }
@@ -274,7 +275,10 @@ fn slim_repos(items: Vec<Value>) -> Vec<RepoSummary> {
 }
 
 /// Lists the authenticated user's repositories.
-pub async fn list_my_repos(forge: &Forge, params: PageParams) -> Result<CallToolResult, McpError> {
+pub async fn list_my_repos(
+    forge: &ForgeClient,
+    params: PageParams,
+) -> Result<CallToolResult, McpError> {
     // With no explicit paging, walk every page so the caller gets the complete set; an
     // explicit page or limit opts back into single-page control.
     if params.page.is_none() && params.limit.is_none() {
@@ -297,7 +301,7 @@ pub async fn list_my_repos(forge: &Forge, params: PageParams) -> Result<CallTool
 }
 
 /// Gets one repository's details (slimmed to the same fields as `list_my_repos`).
-pub async fn get_repo(forge: &Forge, params: RepoRef) -> Result<CallToolResult, McpError> {
+pub async fn get_repo(forge: &ForgeClient, params: RepoRef) -> Result<CallToolResult, McpError> {
     let repo = forge
         .get_repo(&params.owner, &params.repo)
         .await
@@ -433,7 +437,7 @@ pub struct CombinedStatusParams {
 
 /// The one-line answer to "did CI pass for this ref".
 pub async fn get_combined_status(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CombinedStatusParams,
 ) -> Result<CallToolResult, McpError> {
     let raw = forge
@@ -592,7 +596,7 @@ pub struct RepoTreeParams {
 
 /// Lists every status reported against a commit.
 pub async fn get_commit_statuses(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CommitStatusesParams,
 ) -> Result<CallToolResult, McpError> {
     let (statuses, total) = forge
@@ -615,7 +619,7 @@ pub async fn get_commit_statuses(
 
 /// Reads a repository's git tree.
 pub async fn get_repo_tree(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: RepoTreeParams,
 ) -> Result<CallToolResult, McpError> {
     let sha = params.sha.as_deref().unwrap_or("HEAD");
@@ -706,7 +710,7 @@ fn slim_branch_protections(items: &[Value]) -> Vec<BranchProtectionSummary> {
 
 /// Lists a repository's branch protection rules.
 pub async fn list_branch_protections(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: RepoRef,
 ) -> Result<CallToolResult, McpError> {
     let (rules, total) = forge
@@ -852,7 +856,10 @@ pub struct ListKeysParams {
 }
 
 /// Lists an account's SSH and GPG keys, both kinds in one answer.
-pub async fn list_keys(forge: &Forge, params: ListKeysParams) -> Result<CallToolResult, McpError> {
+pub async fn list_keys(
+    forge: &ForgeClient,
+    params: ListKeysParams,
+) -> Result<CallToolResult, McpError> {
     let username = params.username.as_deref();
     let (ssh, _) = forge
         .list_ssh_keys(username, None, Some(50))
@@ -1004,7 +1011,7 @@ pub struct GetCommitParams {
 
 /// Lists commits on a ref (auto-paginated unless an explicit page/limit is given).
 pub async fn list_commits(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ListCommitsParams,
 ) -> Result<CallToolResult, McpError> {
     if params.page.is_none() && params.limit.is_none() {
@@ -1043,7 +1050,7 @@ pub async fn list_commits(
 
 /// Gets one commit, slimmed to the same fields a listing entry carries.
 pub async fn get_commit(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: GetCommitParams,
 ) -> Result<CallToolResult, McpError> {
     let commit = forge
@@ -1055,7 +1062,7 @@ pub async fn get_commit(
 
 /// Lists branches in `owner/repo` (auto-paginated unless an explicit page/limit is given).
 pub async fn list_branches(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ListBranchesParams,
 ) -> Result<CallToolResult, McpError> {
     if params.page.is_none() && params.limit.is_none() {
@@ -1126,7 +1133,7 @@ fn slice_lines(
 /// Reads a file's contents (or lists a directory) from `owner/repo`. For a file the base64 body
 /// is decoded: UTF-8 text is returned inline; binary content is reported by size, not dumped.
 pub async fn get_file_contents(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: FileContentsParams,
 ) -> Result<CallToolResult, McpError> {
     // `/` and the empty path both mean the repository root; anything else is encoded, since
@@ -1424,13 +1431,13 @@ fn check_issue_filters(
 
 /// Lists issues in `owner/repo` (open issues by default).
 pub async fn list_issues(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ListIssuesParams,
 ) -> Result<CallToolResult, McpError> {
     let state = Some(state_or_open(params.state.as_deref())?);
     let sort = sort_param(params.sort.as_deref(), &ISSUE_SORTS)?;
     if let Some(sort) = sort
-        && forge.flavor().await == Flavor::Gitea
+        && forge.flavor().await == Platform::Gitea
     {
         return Err(McpError::invalid_params(
             format!(
@@ -1487,7 +1494,10 @@ pub async fn list_issues(
 }
 
 /// Gets one issue by index.
-pub async fn get_issue(forge: &Forge, params: RepoItemRef) -> Result<CallToolResult, McpError> {
+pub async fn get_issue(
+    forge: &ForgeClient,
+    params: RepoItemRef,
+) -> Result<CallToolResult, McpError> {
     let issue = forge
         .get_issue(&params.owner, &params.repo, params.index)
         .await
@@ -1739,7 +1749,7 @@ fn pull_detail(pr: &Value) -> PullDetail {
 /// unfiltered list would be neither the page nor the filter the caller meant. The walk stops at
 /// the usual cap, and `truncated` says so.
 pub async fn list_pull_requests(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ListPullRequestsParams,
 ) -> Result<CallToolResult, McpError> {
     let state = Some(state_or_open(params.state.as_deref())?);
@@ -1765,7 +1775,7 @@ pub async fn list_pull_requests(
     };
 
     let paged = params.page.is_some() || params.limit.is_some();
-    let gitea_head = head.is_some() && forge.flavor().await == Flavor::Gitea;
+    let gitea_head = head.is_some() && forge.flavor().await == Platform::Gitea;
     if paged && !gitea_head {
         let (prs, total) = forge
             .list_pull_requests(
@@ -1817,7 +1827,7 @@ pub async fn list_pull_requests(
 
 /// Gets one pull request by index.
 pub async fn get_pull_request(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: RepoItemRef,
 ) -> Result<CallToolResult, McpError> {
     let pr = forge
@@ -1829,7 +1839,7 @@ pub async fn get_pull_request(
 
 /// Searches repositories by keyword, slimmed to `list_my_repos`' shape.
 pub async fn search_repos(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: SearchReposParams,
 ) -> Result<CallToolResult, McpError> {
     // `repo_search` wraps its results as `{ ok, data }`; the match count comes from
@@ -1851,7 +1861,10 @@ pub async fn search_repos(
 }
 
 /// Lists the organizations the authenticated user belongs to.
-pub async fn list_orgs(forge: &Forge, params: PageParams) -> Result<CallToolResult, McpError> {
+pub async fn list_orgs(
+    forge: &ForgeClient,
+    params: PageParams,
+) -> Result<CallToolResult, McpError> {
     let (orgs, total) = forge
         .list_orgs(params.page, params.limit)
         .await
@@ -1931,7 +1944,7 @@ fn summarize_notification(n: LooseNotification) -> NotificationSummary {
 
 /// Lists the user's notification threads (unread by default; `all` includes read ones).
 pub async fn list_notifications(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ListNotificationsParams,
 ) -> Result<CallToolResult, McpError> {
     let (raw, total) = forge
@@ -2016,7 +2029,7 @@ const COMMENT_PAGE_SIZE: u32 = 50;
 /// oldest first (checked live: a 69-comment Codeberg issue and a 5-comment gitea.com one came
 /// back whole for `limit=5`/`limit=2`). So the thread is fetched once and paged here.
 pub async fn list_issue_comments(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ListCommentsParams,
 ) -> Result<CallToolResult, McpError> {
     let (raw, _) = forge
@@ -2123,7 +2136,7 @@ pub struct ListReviewsParams {
 /// Lists the reviews on a pull request (approve / request-changes / comment verdicts and
 /// their summary bodies). Inline line comments are reported only as `comments_count`.
 pub async fn list_pull_request_reviews(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ListReviewsParams,
 ) -> Result<CallToolResult, McpError> {
     let (raw, total) = forge
@@ -2210,7 +2223,7 @@ fn slim_changed_files(items: Vec<Value>) -> Vec<ChangedFileSummary> {
 
 /// Lists the files a pull request changes, with per-file line counts.
 pub async fn list_pull_request_files(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ListPullRequestFilesParams,
 ) -> Result<CallToolResult, McpError> {
     let (owner, repo, index) = (&params.owner, &params.repo, params.index);
@@ -2334,7 +2347,7 @@ fn truncate_to_lines(text: &str, max_bytes: usize) -> (String, bool) {
 
 /// Reads a pull request's unified diff, optionally narrowed to one file.
 pub async fn get_pull_request_diff(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: PullRequestDiffParams,
 ) -> Result<CallToolResult, McpError> {
     let diff = forge
@@ -2536,6 +2549,12 @@ pub struct MigrateRepoParams {
     /// Leave unset for a public source.
     #[serde(default)]
     pub authenticate: Option<bool>,
+    /// With a forges file: the forge the repository is migrated *from*, by its name in that
+    /// file (any platform; see `list_forges`). Its export token is sent as the source
+    /// credential, and `clone_addr` must be on its host. Leave unset for a public source.
+    /// Replaces `authenticate` and `auth_username`, which are refused with a forges file.
+    #[serde(default)]
+    pub source_shop: Option<String>,
     /// Also migrate issues. Requires a non-`git` `service`. Defaults to false.
     #[serde(default)]
     pub issues: Option<bool>,
@@ -2573,7 +2592,7 @@ pub struct MigrateRepoParams {
 
 /// Creates a repository for the authenticated user (defaults to private).
 pub async fn create_repo(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CreateRepoParams,
 ) -> Result<CallToolResult, McpError> {
     let mut body = serde_json::Map::new();
@@ -2618,7 +2637,10 @@ fn edit_repo_body(params: EditRepoParams) -> serde_json::Map<String, Value> {
 }
 
 /// Edits repository settings; refuses a no-op call with nothing to change.
-pub async fn edit_repo(forge: &Forge, params: EditRepoParams) -> Result<CallToolResult, McpError> {
+pub async fn edit_repo(
+    forge: &ForgeClient,
+    params: EditRepoParams,
+) -> Result<CallToolResult, McpError> {
     let (owner, repo) = (params.owner.clone(), params.repo.clone());
     let body = edit_repo_body(params);
     if body.is_empty() {
@@ -2637,7 +2659,7 @@ pub async fn edit_repo(forge: &Forge, params: EditRepoParams) -> Result<CallTool
 
 /// Deletes a repository — guarded by an exact `owner/repo` confirmation.
 pub async fn delete_repo(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: DeleteRepoParams,
 ) -> Result<CallToolResult, McpError> {
     let expected = format!("{}/{}", params.owner, params.repo);
@@ -2802,7 +2824,7 @@ fn insert_migrate_credential(
 /// name, which blocks a retry. So the name is checked to be free first, and looked up again
 /// after a failure to say whether something was left.
 pub async fn migrate_repo(
-    forge: &Forge,
+    forge: &ForgeClient,
     migrate_token: Option<&str>,
     params: MigrateRepoParams,
 ) -> Result<CallToolResult, McpError> {
@@ -2903,7 +2925,7 @@ pub struct CreateIssueParams {
 /// labels endpoint `edit_issue` uses, and the issue is read back. A failure there is reported
 /// with the new issue's number, since the issue exists and retrying would make a second one.
 pub async fn create_issue(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CreateIssueParams,
 ) -> Result<CallToolResult, McpError> {
     let mut body = serde_json::Map::new();
@@ -2963,7 +2985,7 @@ pub struct CreateBranchParams {
 
 /// Creates a branch in `owner/repo`, optionally from a given ref.
 pub async fn create_branch(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CreateBranchParams,
 ) -> Result<CallToolResult, McpError> {
     let mut body = serde_json::Map::new();
@@ -3008,7 +3030,7 @@ pub struct CreatePullRequestParams {
 
 /// Opens a pull request in `owner/repo` from `head` into `base`.
 pub async fn create_pull_request(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CreatePullRequestParams,
 ) -> Result<CallToolResult, McpError> {
     let mut body = serde_json::Map::new();
@@ -3104,7 +3126,7 @@ fn edit_pull_request_body(
 /// Edits a pull request in place: title, body, target `base` branch, `state` (`open`/`closed`),
 /// or `allow_maintainer_edit`.
 pub async fn edit_pull_request(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: EditPullRequestParams,
 ) -> Result<CallToolResult, McpError> {
     let body = edit_pull_request_body(&params)?;
@@ -3143,7 +3165,7 @@ pub struct CommentOnIssueParams {
 
 /// Adds a comment to an issue or pull request.
 pub async fn comment_on_issue(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CommentOnIssueParams,
 ) -> Result<CallToolResult, McpError> {
     let body = serde_json::json!({ "body": params.body });
@@ -3176,7 +3198,7 @@ pub struct EditIssueCommentParams {
 /// read-back fails, the edit has still been saved, so the PATCH reply is returned with a
 /// note rather than an error a caller might retry.
 pub async fn edit_issue_comment(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: EditIssueCommentParams,
 ) -> Result<CallToolResult, McpError> {
     let body = serde_json::json!({ "body": params.body });
@@ -3362,7 +3384,7 @@ struct EditedIssue {
 /// answer shows them; any the forge did not apply are named in `labels_not_found` or
 /// `labels_excluded`.
 pub async fn edit_issue(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: EditIssueParams,
 ) -> Result<CallToolResult, McpError> {
     let body = edit_issue_body(&params)?;
@@ -3446,7 +3468,7 @@ pub struct MergePullRequestParams {
 /// Merges a pull request, then reads it back: both forges answer the merge itself with an empty
 /// `200`, so the pull request as it now stands is the useful answer.
 pub async fn merge_pull_request(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: MergePullRequestParams,
 ) -> Result<CallToolResult, McpError> {
     let style = params.style.as_deref().unwrap_or("merge");
@@ -3585,7 +3607,7 @@ fn create_review_body(params: &CreatePullRequestReviewParams) -> Result<Value, M
 
 /// Creates a review on a pull request: submitted with a verdict, or pending.
 pub async fn create_pull_request_review(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CreatePullRequestReviewParams,
 ) -> Result<CallToolResult, McpError> {
     let body = create_review_body(&params)?;
@@ -3612,7 +3634,7 @@ pub struct ReviewRef {
 
 /// Reads one review.
 pub async fn get_pull_request_review(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ReviewRef,
 ) -> Result<CallToolResult, McpError> {
     let raw = forge
@@ -3682,7 +3704,7 @@ fn summarize_review_comment(c: RawReviewComment) -> ReviewCommentSummary {
 
 /// Lists a review's inline comments.
 pub async fn list_pull_request_review_comments(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ReviewRef,
 ) -> Result<CallToolResult, McpError> {
     let raw = forge
@@ -3721,7 +3743,7 @@ pub struct SubmitPullRequestReviewParams {
 
 /// Submits a pending review with a verdict.
 pub async fn submit_pull_request_review(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: SubmitPullRequestReviewParams,
 ) -> Result<CallToolResult, McpError> {
     let event = review_event(&params.verdict, false)?;
@@ -3745,7 +3767,7 @@ pub async fn submit_pull_request_review(
 
 /// Deletes a review, inline comments and all.
 pub async fn delete_pull_request_review(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ReviewRef,
 ) -> Result<CallToolResult, McpError> {
     forge
@@ -3781,7 +3803,7 @@ pub struct DismissPullRequestReviewParams {
 
 /// Dismisses a review, so it no longer counts toward approval, or restores a dismissed one.
 pub async fn dismiss_pull_request_review(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: DismissPullRequestReviewParams,
 ) -> Result<CallToolResult, McpError> {
     let body = match (params.undo, params.message) {
@@ -3839,7 +3861,7 @@ pub struct RequestReviewersParams {
 /// Requests reviews from users or teams, or withdraws those requests, then reports who is
 /// requested now.
 pub async fn request_pull_request_reviewers(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: RequestReviewersParams,
 ) -> Result<CallToolResult, McpError> {
     if params.reviewers.is_empty() && params.team_reviewers.is_empty() {
@@ -3901,7 +3923,7 @@ pub struct DeleteBranchParams {
 /// plain `404 not found`, which reads the same for a missing repository, so that gets the
 /// same lookup and the same message.
 pub async fn delete_branch(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: DeleteBranchParams,
 ) -> Result<CallToolResult, McpError> {
     let branch = repo_path_param("branch", &params.branch)?;
@@ -4009,7 +4031,7 @@ pub struct CreateOrUpdateFileParams {
 
 /// Creates a file, or replaces one's content, as a single commit.
 pub async fn create_or_update_file(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CreateOrUpdateFileParams,
 ) -> Result<CallToolResult, McpError> {
     let path = repo_path_param("path", &params.path)?;
@@ -4065,7 +4087,7 @@ pub struct DeleteFileParams {
 
 /// Deletes a file, as a single commit.
 pub async fn delete_file(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: DeleteFileParams,
 ) -> Result<CallToolResult, McpError> {
     let path = repo_path_param("path", &params.path)?;
@@ -4114,6 +4136,11 @@ pub struct AddPushMirrorParams {
     /// username/token is sent and the response carries a `public_key` to add on the remote.
     #[serde(default)]
     pub use_ssh: Option<bool>,
+    /// With a forges file: the forge the mirror pushes *to*, by its name in that file (any
+    /// platform; see `list_forges`). Its mirror token is sent as the push credential, and
+    /// `remote_address` must be on its host. Not needed with `use_ssh`.
+    #[serde(default)]
+    pub target_shop: Option<String>,
 }
 
 /// Parameters for the `delete_push_mirror` tool.
@@ -4131,7 +4158,7 @@ pub struct DeletePushMirrorParams {
 /// `FORGEJO_MIRROR_TOKEN` (`mirror_token`), never as a tool argument, so it stays out of the
 /// conversation; pass `use_ssh = true` to use key auth instead.
 pub async fn add_push_mirror(
-    forge: &Forge,
+    forge: &ForgeClient,
     mirror_token: Option<&str>,
     params: AddPushMirrorParams,
 ) -> Result<CallToolResult, McpError> {
@@ -4190,7 +4217,10 @@ pub async fn add_push_mirror(
 }
 
 /// Lists the push mirrors on `owner/repo` (secrets are never part of the response).
-pub async fn list_push_mirrors(forge: &Forge, params: RepoRef) -> Result<CallToolResult, McpError> {
+pub async fn list_push_mirrors(
+    forge: &ForgeClient,
+    params: RepoRef,
+) -> Result<CallToolResult, McpError> {
     let (raw, total) = forge
         .list_push_mirrors(&params.owner, &params.repo, None, None)
         .await
@@ -4200,7 +4230,7 @@ pub async fn list_push_mirrors(forge: &Forge, params: RepoRef) -> Result<CallToo
 
 /// Removes a push mirror from `owner/repo` by its `remote_name`.
 pub async fn delete_push_mirror(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: DeletePushMirrorParams,
 ) -> Result<CallToolResult, McpError> {
     forge
@@ -4211,7 +4241,10 @@ pub async fn delete_push_mirror(
 }
 
 /// Triggers an immediate sync of every push mirror on `owner/repo`.
-pub async fn sync_push_mirrors(forge: &Forge, params: RepoRef) -> Result<CallToolResult, McpError> {
+pub async fn sync_push_mirrors(
+    forge: &ForgeClient,
+    params: RepoRef,
+) -> Result<CallToolResult, McpError> {
     forge
         .sync_push_mirrors(&params.owner, &params.repo)
         .await
@@ -4429,7 +4462,7 @@ fn label_color(raw: &str) -> Result<String, McpError> {
 
 /// Lists a repository's labels and, when its owner is an organization, the organization's,
 /// which its issues can carry too. Both lists are short, so both are walked whole.
-pub async fn list_labels(forge: &Forge, params: RepoRef) -> Result<CallToolResult, McpError> {
+pub async fn list_labels(forge: &ForgeClient, params: RepoRef) -> Result<CallToolResult, McpError> {
     let own = gather_all(|page, limit| {
         Box::pin(forge.list_labels(&params.owner, &params.repo, Some(page), Some(limit)))
     })
@@ -4465,7 +4498,7 @@ pub async fn list_labels(forge: &Forge, params: RepoRef) -> Result<CallToolResul
 
 /// Creates a repository label.
 pub async fn create_label(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CreateLabelParams,
 ) -> Result<CallToolResult, McpError> {
     if params.name.trim().is_empty() {
@@ -4530,7 +4563,7 @@ fn edit_label_body(params: &EditLabelParams) -> Result<serde_json::Map<String, V
 
 /// Edits a repository label in place.
 pub async fn edit_label(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: EditLabelParams,
 ) -> Result<CallToolResult, McpError> {
     let body = edit_label_body(&params)?;
@@ -4547,7 +4580,10 @@ pub async fn edit_label(
 }
 
 /// Deletes a repository label. It is read first, so the answer names what went.
-pub async fn delete_label(forge: &Forge, params: LabelRef) -> Result<CallToolResult, McpError> {
+pub async fn delete_label(
+    forge: &ForgeClient,
+    params: LabelRef,
+) -> Result<CallToolResult, McpError> {
     let label = forge
         .get_label(&params.owner, &params.repo, params.label_id)
         .await
@@ -4577,7 +4613,7 @@ fn checked_state<'a>(state: &'a str, allowed: &[&str]) -> Result<&'a str, McpErr
 
 /// Lists a repository's milestones, walking every page.
 pub async fn list_milestones(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ListMilestonesParams,
 ) -> Result<CallToolResult, McpError> {
     let state = params
@@ -4603,7 +4639,7 @@ pub async fn list_milestones(
 
 /// Creates a milestone.
 pub async fn create_milestone(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CreateMilestoneParams,
 ) -> Result<CallToolResult, McpError> {
     if params.title.trim().is_empty() {
@@ -4663,7 +4699,7 @@ fn edit_milestone_body(
 
 /// Edits a milestone in place; `state` closes or reopens it.
 pub async fn edit_milestone(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: EditMilestoneParams,
 ) -> Result<CallToolResult, McpError> {
     let body = edit_milestone_body(&params)?;
@@ -4682,7 +4718,7 @@ pub async fn edit_milestone(
 /// Deletes a milestone. It is read first, so the answer names what went and how many issues
 /// it held.
 pub async fn delete_milestone(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: MilestoneRef,
 ) -> Result<CallToolResult, McpError> {
     let milestone = forge
@@ -5056,7 +5092,7 @@ fn release_detail(value: &Value) -> ReleaseDetail {
 
 /// Lists a repository's releases, newest first.
 pub async fn list_releases(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ListReleasesParams,
 ) -> Result<CallToolResult, McpError> {
     if params.page.is_none() && params.limit.is_none() {
@@ -5081,7 +5117,10 @@ pub async fn list_releases(
 
 /// Gets one release by its git tag — the lookup that makes a release script idempotent, since
 /// the tag is known before the release exists and the numeric id only after.
-pub async fn get_release(forge: &Forge, params: ReleaseTagRef) -> Result<CallToolResult, McpError> {
+pub async fn get_release(
+    forge: &ForgeClient,
+    params: ReleaseTagRef,
+) -> Result<CallToolResult, McpError> {
     let release = forge
         .get_release_by_tag(&params.owner, &params.repo, &params.tag)
         .await
@@ -5115,7 +5154,7 @@ fn release_404_hint(err: crate::mcp_core::ApiError, owner: &str, repo: &str) -> 
 
 /// Lists the files attached to one release.
 pub async fn list_release_assets(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ReleaseRef,
 ) -> Result<CallToolResult, McpError> {
     let assets = forge
@@ -5132,7 +5171,7 @@ pub async fn list_release_assets(
 
 /// Creates a release on an existing tag.
 pub async fn create_release(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: CreateReleaseParams,
 ) -> Result<CallToolResult, McpError> {
     if params.tag_name.trim().is_empty() {
@@ -5183,7 +5222,7 @@ pub async fn create_release(
 /// This is the tool for correcting published notes. The alternative — delete the release and
 /// recreate it — takes its assets with it.
 pub async fn edit_release(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: EditReleaseParams,
 ) -> Result<CallToolResult, McpError> {
     let mut body = serde_json::Map::new();
@@ -5323,7 +5362,7 @@ fn read_upload(
 /// Uploads a file to the selected discussion target and returns the upload details.
 /// The attachment under `asset` includes its `browser_download_url` for use in Markdown.
 pub async fn upload_issue_attachment(
-    forge: &Forge,
+    forge: &ForgeClient,
     policy: &UploadPolicy,
     params: UploadIssueAttachmentParams,
 ) -> Result<CallToolResult, McpError> {
@@ -5356,7 +5395,7 @@ pub async fn upload_issue_attachment(
 ///
 /// The file is read under [`UploadPolicy`]; see [`read_upload`] for why that is not optional.
 pub async fn upload_release_asset(
-    forge: &Forge,
+    forge: &ForgeClient,
     policy: &UploadPolicy,
     params: UploadReleaseAssetParams,
 ) -> Result<CallToolResult, McpError> {
@@ -5377,7 +5416,7 @@ pub async fn upload_release_asset(
 /// Removes one file from a release. Forgejo keeps same-named assets side by side, so replacing
 /// an asset means deleting the old one first.
 pub async fn delete_release_asset(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: DeleteReleaseAssetParams,
 ) -> Result<CallToolResult, McpError> {
     forge
@@ -5679,7 +5718,7 @@ fn inline_result(
 /// when no root is configured. The size the API reports is checked before any bytes are
 /// fetched, and the fetch itself stops at the cap whatever the API said.
 pub async fn download_attachment(
-    forge: &Forge,
+    forge: &ForgeClient,
     policy: &DownloadPolicy,
     params: DownloadAttachmentParams,
 ) -> Result<CallToolResult, McpError> {
@@ -6014,7 +6053,7 @@ fn slim_runs(items: &[Value]) -> Vec<RunSummary> {
 /// unknown `workflow_id` also 404s (`workflow "ci.yml" not found`), where Forgejo returns an
 /// empty list. Both confirmed live.
 pub async fn list_workflow_runs(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: ListWorkflowRunsParams,
 ) -> Result<CallToolResult, McpError> {
     let filters = RunFilters {
@@ -6046,7 +6085,10 @@ pub async fn list_workflow_runs(
 ///
 /// The raw run was about 20 KB on Codeberg (27 October 2026): the whole push `event_payload`
 /// (as an escaped string), the repository twice, and `trigger_user` with its email address.
-pub async fn get_workflow_run(forge: &Forge, params: RunRef) -> Result<CallToolResult, McpError> {
+pub async fn get_workflow_run(
+    forge: &ForgeClient,
+    params: RunRef,
+) -> Result<CallToolResult, McpError> {
     let run = forge
         .get_workflow_run(&params.owner, &params.repo, params.run_id)
         .await
@@ -6156,7 +6198,10 @@ fn normalize_job(job: &Value) -> JobSummary {
 ///
 /// Forgejo answers with a bare array; Gitea wraps it as `{ jobs, total_count }`. Both are
 /// unwrapped here, and `truncated` is set only if Gitea reports more jobs than it returned.
-pub async fn list_workflow_jobs(forge: &Forge, params: RunRef) -> Result<CallToolResult, McpError> {
+pub async fn list_workflow_jobs(
+    forge: &ForgeClient,
+    params: RunRef,
+) -> Result<CallToolResult, McpError> {
     let body = forge
         .list_workflow_jobs(&params.owner, &params.repo, params.run_id)
         .await
@@ -6355,7 +6400,10 @@ fn clean_log(raw: &str, timestamps: bool) -> String {
 /// answer gives the window's byte offsets in the whole log and, where there is more, the
 /// `earlier` / `later` windows to ask for next, so a caller walks back from the tail without
 /// arithmetic of its own.
-pub async fn get_job_log(forge: &Forge, params: JobLogParams) -> Result<CallToolResult, McpError> {
+pub async fn get_job_log(
+    forge: &ForgeClient,
+    params: JobLogParams,
+) -> Result<CallToolResult, McpError> {
     let len = params.max_bytes.unwrap_or(LOG_DEFAULT_BYTES);
     if len == 0 || len > LOG_MAX_BYTES {
         return Err(McpError::invalid_params(
@@ -6465,7 +6513,7 @@ pub struct DispatchWorkflowParams {
 /// the acknowledgement — hence the synthesized object, which says plainly that the run was
 /// accepted and that finding it means listing runs.
 pub async fn dispatch_workflow(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: DispatchWorkflowParams,
 ) -> Result<CallToolResult, McpError> {
     let run = forge
@@ -6536,7 +6584,7 @@ fn returned_run(body: Value, expect_run: bool) -> Option<Value> {
 /// run, so there only the run itself says what happened. The action has already succeeded if
 /// the read fails, so that is a note, not an error.
 async fn run_after(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: &RunRef,
     returned: Option<Value>,
     mut out: serde_json::Map<String, Value>,
@@ -6570,7 +6618,12 @@ async fn run_after(
 
 /// The error for an instance without an action's endpoint: what it lacks, which Forgejo
 /// release added it, and the version the instance reports — fetched only now, on the way out.
-async fn missing_endpoint(forge: &Forge, err: &ForgeError, action: &str, since: &str) -> McpError {
+async fn missing_endpoint(
+    forge: &ForgeClient,
+    err: &ForgeError,
+    action: &str,
+    since: &str,
+) -> McpError {
     let version = forge
         .server_version()
         .await
@@ -6591,7 +6644,7 @@ async fn missing_endpoint(forge: &Forge, err: &ForgeError, action: &str, since: 
 
 /// Cancels a pending or running workflow run, on Forgejo 16+ or Gitea.
 pub async fn cancel_workflow_run(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: RunRef,
 ) -> Result<CallToolResult, McpError> {
     let body = match forge
@@ -6616,7 +6669,7 @@ pub async fn cancel_workflow_run(
 /// nothing reliable about which routes it has. The request is made, and a missing route —
 /// harmless, since nothing ran — is reported as such, with the version the instance gives.
 pub async fn rerun_workflow(
-    forge: &Forge,
+    forge: &ForgeClient,
     params: RerunWorkflowParams,
 ) -> Result<CallToolResult, McpError> {
     let body = match forge
@@ -6769,10 +6822,10 @@ mod tests {
             (200, serde_json::json!({ "version": "17.0.4" })),
             (200, serde_json::json!({ "version": "17.0.4" })),
         ]);
-        assert_eq!(forge.flavor().await, Flavor::Forgejo);
+        assert_eq!(forge.flavor().await, Platform::Forgejo);
         // Cached: a second ask makes no request (the stub has no third reply to give).
-        assert_eq!(forge.flavor().await, Flavor::Forgejo);
-        assert_eq!(forge.flavor_if_known(), Some(Flavor::Forgejo));
+        assert_eq!(forge.flavor().await, Platform::Forgejo);
+        assert_eq!(forge.flavor_if_known(), Some(Platform::Forgejo));
 
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 2);
@@ -6791,9 +6844,9 @@ mod tests {
             ),
             (404, Value::Null),
         ]);
-        assert_eq!(forge.flavor().await, Flavor::Gitea);
-        assert_eq!(forge.flavor().await, Flavor::Gitea);
-        assert_eq!(forge.flavor_if_known(), Some(Flavor::Gitea));
+        assert_eq!(forge.flavor().await, Platform::Gitea);
+        assert_eq!(forge.flavor().await, Platform::Gitea);
+        assert_eq!(forge.flavor_if_known(), Some(Platform::Gitea));
         assert_eq!(server.join().unwrap().len(), 2);
     }
 
@@ -6805,8 +6858,8 @@ mod tests {
             200,
             serde_json::json!({ "version": "17.0.0-179-813be22+gitea-1.22.0" }),
         )]);
-        assert_eq!(forge.flavor().await, Flavor::Forgejo);
-        assert_eq!(forge.flavor_if_known(), Some(Flavor::Forgejo));
+        assert_eq!(forge.flavor().await, Platform::Forgejo);
+        assert_eq!(forge.flavor_if_known(), Some(Platform::Forgejo));
         assert_eq!(server.join().unwrap().len(), 1);
     }
 
@@ -6824,7 +6877,7 @@ mod tests {
                 (200, serde_json::json!({ "version": "17.0.4" })),
                 inconclusive,
             ]);
-            assert_eq!(forge.flavor().await, Flavor::Gitea);
+            assert_eq!(forge.flavor().await, Platform::Gitea);
             assert_eq!(forge.flavor_if_known(), None);
             assert_eq!(server.join().unwrap().len(), 2);
         }
@@ -7079,7 +7132,7 @@ mod tests {
     async fn merge_refuses_an_unknown_style_and_a_short_head_sha_before_any_request() {
         // An unreachable instance: reaching the network would fail differently.
         let url = url::Url::parse("https://example.invalid").unwrap();
-        let forge = Forge::new(&url, "t").unwrap();
+        let forge = ForgeClient::new(&url, "t").unwrap();
         let params = item_params::<MergePullRequestParams>;
         let err = merge_pull_request(&forge, params(serde_json::json!({ "style": "octopus" })))
             .await
@@ -7098,7 +7151,7 @@ mod tests {
     #[tokio::test]
     async fn file_writes_refuse_a_path_that_leaves_the_repository() {
         let url = url::Url::parse("https://example.invalid").unwrap();
-        let forge = Forge::new(&url, "t").unwrap();
+        let forge = ForgeClient::new(&url, "t").unwrap();
         let params: CreateOrUpdateFileParams = serde_json::from_value(serde_json::json!({
             "owner": "o", "repo": "r", "path": "../../../user", "content": "x",
         }))
@@ -7221,7 +7274,7 @@ mod tests {
         for (index, comment_id, route) in [(Some(12), None, "12"), (None, Some(9), "comments/9")] {
             let socket = TcpListener::bind("127.0.0.1:0").unwrap();
             let base = format!("http://{}/", socket.local_addr().unwrap());
-            let api = Forge::new(&url::Url::parse(&base).unwrap(), "write-token").unwrap();
+            let api = ForgeClient::new(&url::Url::parse(&base).unwrap(), "write-token").unwrap();
             let reply = serde_json::json!({"id": 1, "browser_download_url": format!("{base}attachments/sample")});
             let json = reply.to_string();
             let server = std::thread::spawn(move || {
@@ -7660,6 +7713,7 @@ mod tests {
             private: None,
             auth_username: None,
             authenticate: None,
+            source_shop: None,
             issues: None,
             pull_requests: None,
             labels: None,
@@ -9228,20 +9282,22 @@ index cc10f213c2..d3bf724104 100644
 }
 
 #[cfg(test)]
-mod review_tests {
+pub(crate) mod review_tests {
     use super::*;
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::net::TcpListener;
 
     /// One request as the stub server saw it: the request line and the body.
-    pub(super) type Seen = (String, String);
+    pub(crate) type Seen = (String, String);
 
     /// Serves `replies` in order on a loopback port, one connection each, and records what it
     /// was sent. A reply is a status and a body; an empty body is sent with no content type.
-    pub(super) fn stub(replies: Vec<(u16, Value)>) -> (Forge, std::thread::JoinHandle<Vec<Seen>>) {
+    pub(crate) fn stub(
+        replies: Vec<(u16, Value)>,
+    ) -> (ForgeClient, std::thread::JoinHandle<Vec<Seen>>) {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/", socket.local_addr().unwrap());
-        let forge = Forge::new(&url::Url::parse(&base).unwrap(), "write-token").unwrap();
+        let forge = ForgeClient::new(&url::Url::parse(&base).unwrap(), "write-token").unwrap();
         let server = std::thread::spawn(move || {
             let mut seen = Vec::new();
             for (status, reply) in replies {
@@ -9293,8 +9349,8 @@ mod review_tests {
     }
 
     /// A forge that nothing answers at: for refusals that must come before any request.
-    pub(super) fn unreachable() -> Forge {
-        Forge::new(&url::Url::parse("http://127.0.0.1:9/").unwrap(), "t").unwrap()
+    pub(super) fn unreachable() -> ForgeClient {
+        ForgeClient::new(&url::Url::parse("http://127.0.0.1:9/").unwrap(), "t").unwrap()
     }
 
     fn create_params(extra: Value) -> CreatePullRequestReviewParams {
@@ -9551,10 +9607,10 @@ mod download_tests {
     type Reply = (u16, &'static str, Vec<u8>);
 
     /// Serves `replies` in order on a loopback port, one connection each, recording each GET.
-    fn stub(replies: Vec<Reply>) -> (Forge, std::thread::JoinHandle<Vec<Seen>>) {
+    fn stub(replies: Vec<Reply>) -> (ForgeClient, std::thread::JoinHandle<Vec<Seen>>) {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/", socket.local_addr().unwrap());
-        let forge = Forge::new(&url::Url::parse(&base).unwrap(), "read-token").unwrap();
+        let forge = ForgeClient::new(&url::Url::parse(&base).unwrap(), "read-token").unwrap();
         let server = std::thread::spawn(move || {
             let mut seen = Vec::new();
             for (status, content_type, body) in replies {
@@ -9914,7 +9970,8 @@ mod download_tests {
 
     #[tokio::test]
     async fn bad_requests_are_refused_before_anything_is_fetched() {
-        let nowhere = Forge::new(&url::Url::parse("http://127.0.0.1:9/").unwrap(), "t").unwrap();
+        let nowhere =
+            ForgeClient::new(&url::Url::parse("http://127.0.0.1:9/").unwrap(), "t").unwrap();
         for (extra, expected) in [
             (serde_json::json!({}), "exactly one"),
             (

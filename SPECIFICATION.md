@@ -71,8 +71,24 @@ follows the recommended migration: `init_tracing` writes to stderr, never `notif
 
 ## Configuration
 
-*These variables are planned to give way to a forges file; see
-[Proposed: forges](#proposed-forges).*
+There are two ways to configure a server entry. The first is the one to use; the second is the
+original one, kept working for now.
+
+**With a forges file** (since v0.30.0; see [Forges](#forges)). The entry names a platform and
+drives every forge of that platform in the file.
+
+| Variable | Required | Default | Meaning |
+|---|---|---|---|
+| `FORGE_PLATFORM` | **yes** | — | `forgejo` or `gitea`. Its presence is what selects this mode. An unrecognized value fails startup. |
+| `FORGES_FILE` | no | `$XDG_CONFIG_HOME/forgejo-mcp-rs/forges.toml`, else `~/.config/forgejo-mcp-rs/forges.toml` | The forges file. |
+| the variables the file names | per forge | — | Each forge's `read_token_env` (required for a forge this entry drives), `write_token_env`, `export_token_env` and `mirror_token_env`. |
+| `FORGE_TOOLSETS` | no | `account,repositories` | The toolset floor. |
+
+In this mode `FORGEJO_URL`, `FORGEJO_FLAVOR`, the `FORGEJO_TOKEN*` variables,
+`FORGEJO_MIGRATE_TOKEN`, `FORGEJO_MIRROR_TOKEN` and `FORGEJO_TOOLSETS` are not read; each one
+that is set is named in a startup warning.
+
+**Without one** (deprecated since v0.30.0). The entry is a single unnamed forge:
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
@@ -81,6 +97,7 @@ follows the recommended migration: `init_tracing` writes to stderr, never `notif
 | `FORGEJO_WRITE_MINUTES` | no | `10` | Default write-mode window, clamped to `1..=60`. |
 | `FORGEJO_URL` | no | `https://codeberg.org` | Instance base URL. |
 | `FORGEJO_FLAVOR` | no | `auto` | `forgejo` / `gitea` / `auto`. Pins the instance flavor instead of detecting it; only the Actions tools consult it. An unrecognized value fails startup. |
+| `FORGEJO_TOOLSETS` | no | `account,repositories` | The toolset floor. |
 | `RUST_LOG` | no | `forgejo_mcp_rs=info` | Tracing filter (logs go to stderr). |
 
 \* A read token is required (under either name); the server refuses to start without one. A
@@ -93,7 +110,7 @@ a scope check.
 **No Forgejo version is pinned.** `FORGEJO_URL` points at any Forgejo instance — Codeberg is
 only the default, not an assumption — and the client targets the documented REST API rather
 than a specific release. Where a version *does* matter it is called out inline (the Forgejo 15
-token-scoping tightening, the Actions-runs endpoints); the `version` tool reports whatever the
+token-scoping tightening, the Actions-runs endpoints); the `get_version` tool reports whatever the
 connected instance is running, which is the reliable way to check rather than trusting a
 version named in these docs.
 
@@ -125,7 +142,7 @@ are refused until the model deliberately elevates — "sudo with a timeout":
 - Write tools (`create_repo`, `delete_repo`) refuse with `invalid_params` if the write token
   is absent or write mode is inactive. `delete_repo` additionally requires a `confirm` argument
   exactly equal to `"owner/repo"`.
-- It is **loud**: `write_status` reports the state anytime, every write result notes the
+- It is **loud**: `get_write_status` reports the state anytime, every write result notes the
   remaining window, and the instructions tell the model to announce elevation and actions.
 
 **Honest scope:** both tokens live in the process's memory throughout, so this is a
@@ -139,7 +156,7 @@ token-broker process, which is out of scope.
 
 | Tool | Status | Purpose |
 |---|---|---|
-| `whoami` | **done** | The authenticated user (verifies the token). |
+| `get_current_user` | **done** | The authenticated user (verifies the token). `whoami` before v0.30.0. |
 | `list_my_repos` | **done** | Repositories owned by the token's user (auto-paginated, slimmed). |
 | `get_repo` | **done** | One repository's details (incl. default branch and size in KiB), slimmed. |
 | `list_branches` | **done** | Branches in `owner/repo` (auto-paginated, slimmed to name/commit/protected). |
@@ -190,7 +207,8 @@ Require `FORGEJO_TOKEN_WRITE` + active write mode (see the security model).
 
 | Tool | Status | Purpose |
 |---|---|---|
-| `write_status` | **done** | Report mode state (read tool; always available). |
+| `list_forges` | **done** | The forges this server drives and the counterparts it can name (read tool; always available). |
+| `get_write_status` | **done** | Report mode state, for one forge or all (read tool; always available). `write_status` before v0.30.0. |
 | `enable_write_mode` | **done** | Elevate to write mode for a sliding, capped window. |
 | `disable_write_mode` | **done** | Return to read-only immediately. |
 | `create_repo` | **done** | Create a repo for the authenticated user (defaults to private). |
@@ -534,7 +552,7 @@ over stdio against live `gitea.com`, with a read-only token, on 15 September 202
 
 - Flavor detection (`gitea.com` → `gitea`, reporting `1.27.0+dev-954-g1f3981a301`), the
   `FORGEJO_FLAVOR` override, and startup rejection of a bad override value.
-- The read surface against a private repo: `whoami`, `list_my_repos`, `get_repo`,
+- The read surface against a private repo: `get_current_user`, `list_my_repos`, `get_repo`,
   `list_branches`, `get_file_contents` (including a line window), `list_issues`,
   `list_pull_requests`, `list_orgs`, `search_repos`.
 - The Actions read tools against a public repo with real history (`gitea/tea`, 864 runs):
@@ -1509,6 +1527,37 @@ One fix, found the first time the server met a Forgejo that was not Codeberg.
   and `get_job_log` had read that same run, executed by a Forgejo Runner 13.3.0 in a FreeBSD
   jail: the first Actions calls against a forge other than Codeberg.
 
+### v0.30.0 — forges
+
+Built on 25 December 2026, the day both self-hosted instances came up: a Forgejo 17.0.4 and a
+Gitea 28.4.0, each with an Actions runner, beside Codeberg and gitea.com. That gave two forges
+per platform, which is what the proposal had been waiting for. The design is in
+[Forges](#forges), with what the build decided under
+[As built](#as-built); this section records how it was done and what was checked.
+
+**How.** The server holds a list of the forges it drives, each with its own read client, write
+client and `Elevation`. Every tool wrapper resolves its forge first, from `forge_shop`. Rather
+than add a field to seventy parameter structs, the argument is carried by one generic wrapper,
+`OnForge<T>`, which flattens the tool's own parameters beside `forge_shop`; a test holds every
+tool's schema to that (an object, `forge_shop` optional, the tool's own fields and `required`
+list unchanged), and the five tools that reach no forge (`list_forges` and the toolset switches)
+to not taking it. The tool functions in `tools.rs` did not change: they still take one client.
+
+The forges file is parsed by the `toml` crate (parse and serde features only), the one new
+dependency. Unknown keys are refused, so a misspelt `read_token_env` stops startup instead of
+leaving a forge without its token.
+
+**Checked.** 240 unit tests (218 before). Live, through one Forgejo entry and one Gitea entry
+over a file naming all four forges: each entry listed and reached its two forges and refused
+the other platform's by name; with write mode opened on the self-hosted Gitea alone, an issue
+was created and closed there while a write to gitea.com was refused; a Gitea declared as
+`forgejo` was refused on first use and write mode would not open on it; and the `FORGEJO_*`
+configuration still answered, as one unnamed forge.
+
+Not exercised live: `source_shop` and `target_shop` (unit tests only, which cover the host
+match, a lookalike host, a missing token and the old arguments' refusal), and the per-platform
+toolset files.
+
 ## Error handling
 
 `ApiError`s map to MCP errors in `mcp_core::to_mcp`, keyed off `ApiError::is_caller_error`:
@@ -1638,10 +1687,11 @@ proportionate replacement that we fully own and can audit. The
 strict-enum gaps simply don't exist when we define the response shapes ourselves (loose where
 it matters). It also shed `soft_assert` and a duplicate `thiserror` from the dependency tree.
 
-## Proposed: forges
+## Forges
 
-*Proposed 27 October 2026; not built. To be implemented and tested once self-hosted Forgejo and
-Gitea instances are running, so it can be exercised against several forges at once.*
+*Proposed 27 October 2026 and built in v0.30.0 on 25 December 2026, once self-hosted Forgejo
+and Gitea instances were running to exercise it against several forges at once. The text below
+is the proposal as written; [As built](#as-built) records what the build decided.*
 
 ### Why
 
@@ -1767,7 +1817,7 @@ on their own:
 |---|---|
 | `whoami` | `get_current_user` |
 | `version` | `get_version` |
-| `write_status` | `get_write_status`, unless `list_forges` replaces it (see [Not decided yet](#not-decided-yet)) |
+| `write_status` | `get_write_status` (kept beside `list_forges`; see [As built](#as-built)) |
 
 Renaming them alone was set aside on 6 December 2026: a name is part of what a user configures.
 Claude Code's allow rules are keyed by it (`mcp__forgejo__whoami`), so a rename silently brings
@@ -1853,10 +1903,40 @@ forges ship; a 0.x minor bump allows it, as long as the CHANGELOG says so first.
   translation already is. Tool code does not branch on the platform except to ask the client.
   That, and the per-platform servers, keep a future Gitea split cheap.
 
+### As built
+
+Built in v0.30.0. Where the build had to choose, or departs from the text above:
+
+- **`FORGE_PLATFORM` selects the mode, not the file's existence.** The text above says the old
+  configuration applies "with no forges file". Keyed on the file, creating it would have
+  switched every existing entry over at its next start and stopped it for want of
+  `FORGE_PLATFORM`. Keyed on the variable, an entry moves when it is edited.
+- **`get_write_status` stays**, and without `forge_shop` reports every forge the server drives.
+  `list_forges` reports the same write state beside each forge's URL and platform, plus the
+  counterparts. Two tools, because one answers "may I write?" and the other "what is there?".
+- **`disable_write_mode` without `forge_shop` closes every forge.** The rule that nothing lands
+  on a forge by default is about acting on a forge; closing writes is safe everywhere.
+- **`get_version` skips the platform check**, so there is still a tool that answers for a forge
+  that fails it. It reports the declared platform.
+- **The platform check remembers only what the forge settles.** An unreachable forge, or
+  answers that decide nothing, are not remembered: the call goes ahead on the declared platform
+  and the check runs again next time. A mismatch is remembered for the life of the process.
+- **Forge names** are letters, digits, `-`, `_` and `.`, and match without regard to case; two
+  names that differ only in case are refused.
+- **A host matches by name and effective port.** `https://h` and `https://h:443` are the same
+  host; `http://h` is not, so a credential is never sent in the clear to a forge declared with
+  `https`.
+- **`add_push_mirror` with `use_ssh` needs no `target_shop`**, since no credential is sent.
+- **In the old configuration** `source_shop` and `target_shop` are refused, and `authenticate`,
+  `auth_username`, `FORGEJO_MIGRATE_TOKEN` and `FORGEJO_MIRROR_TOKEN` work as before.
+- **In the code**, `Forge` became `ForgeClient` and `Flavor` became `Platform`, and tool output
+  says `platform`. Method names (`flavor`, `with_forced_flavor`) and the prose of the older
+  sections of this file still say flavor; they change as each part is touched.
+
 ### Not decided yet
 
 - Whether the read tools ever reach a `github` or `gitlab` forge.
-- Whether `list_forges` also replaces `write_status`, which would then report every forge.
+- When the `FORGEJO_*` configuration is removed.
 
 ## Milestones
 
@@ -1924,10 +2004,16 @@ forges ship; a 0.x minor bump allows it, as long as the CHANGELOG says so first.
 25. **v0.29.2** — flavor detection for a Forgejo whose version string lacks the `gitea-`
     marker, by asking for Forgejo's own API. *(done; verified live on a self-hosted Forgejo,
     Codeberg and gitea.com)*
-26. **Forges** — named forges in a forges file, one server per platform driving all of that
-    platform's forges, a `forge_shop` argument on every tool, write mode per forge,
-    `platform` in place of flavor, credentials bound to the forge that issued them, and
-    `whoami`, `version` and `write_status` renamed to `verb_noun`. See
-    [Proposed: forges](#proposed-forges). *(proposed,
-    on the roadmap only; waiting for self-hosted instances to test against)*
-27. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.
+26. **v0.30.0** — forges: named forges in a forges file, one server entry per platform driving
+    all of that platform's forges, a `forge_shop` argument on every tool, `list_forges`,
+    write mode per forge, `platform` in place of flavor and checked against the forge,
+    credentials bound to the forge that issued them, and `whoami`, `version` and
+    `write_status` renamed to `verb_noun`. See [Forges](#forges). *(done; verified live on
+    Codeberg, gitea.com and a self-hosted Forgejo and Gitea; `source_shop` and `target_shop`
+    not yet exercised live)*
+27. Next, following forges — exercise `source_shop` and `target_shop` live between the four
+    forges; run `dispatch_workflow`, `cancel_workflow_run` and `rerun_workflow` against the
+    self-hosted Gitea, the first Gitea with Actions available to test on; finish retiring
+    "flavor" for "platform" in method names and the older prose; and set the release that
+    removes the `FORGEJO_*` configuration.
+28. Later — label and milestone filters on `list_pull_requests`, which the forges take by id.

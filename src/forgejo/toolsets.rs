@@ -121,8 +121,8 @@ impl Toolset {
     pub fn tools(self) -> &'static [&'static str] {
         match self {
             Self::Account => &[
-                "whoami",
-                "version",
+                "get_current_user",
+                "get_version",
                 "list_orgs",
                 "list_notifications",
                 "list_keys",
@@ -232,8 +232,9 @@ pub struct ToolsetParams {
 
 /// Tools listed whatever the sets: the write-mode switches and the toolset switches themselves,
 /// so a model can always see where it stands and widen the list.
-pub const ALWAYS_LISTED: [&str; 7] = [
-    "write_status",
+pub const ALWAYS_LISTED: [&str; 8] = [
+    "list_forges",
+    "get_write_status",
     "enable_write_mode",
     "disable_write_mode",
     "list_toolsets",
@@ -296,6 +297,17 @@ pub fn state_path(
     xdg_state_home: Option<OsString>,
     home: Option<OsString>,
 ) -> Option<PathBuf> {
+    state_path_for(&instance_key(instance), xdg_state_home, home)
+}
+
+/// As [`state_path`], for a server that drives a platform's forges from the forges file:
+/// `toolsets-forgejo` or `toolsets-gitea`. Keyed by platform because the listing is per server,
+/// and one server drives all of its platform's forges through the same tools.
+pub fn state_path_for(
+    key: &str,
+    xdg_state_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
     // The XDG spec ignores a relative XDG_STATE_HOME.
     let base = xdg_state_home
         .map(PathBuf::from)
@@ -305,10 +317,7 @@ pub fn state_path(
                 .filter(|p| p.is_absolute())
                 .map(|h| h.join(".local").join("state"))
         })?;
-    Some(
-        base.join("forgejo-mcp-rs")
-            .join(format!("toolsets-{}", instance_key(instance))),
-    )
+    Some(base.join("forgejo-mcp-rs").join(format!("toolsets-{key}")))
 }
 
 /// A file-name-safe key for an instance: `codeberg.org`, `forge.lan_3000`, `example.com_git`.
@@ -755,7 +764,7 @@ mod tests {
         let file = TempFile::new("switch");
         let state = ToolsetState::load(bare(), Some(file.0.clone()));
         assert_eq!(state.live(), bare());
-        assert!(state.is_listed("whoami") && state.is_listed("enable_toolset"));
+        assert!(state.is_listed("get_current_user") && state.is_listed("enable_toolset"));
         assert!(!state.is_listed("get_issue"));
 
         let on = state.switch(Toolset::Issues, true, "2026-12-06");
