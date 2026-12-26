@@ -871,7 +871,7 @@ impl ForgejoMcp {
     #[tool(
         title = "Server and instance version",
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "Report this MCP server's name and version, the connected instance's URL and version, and whether it is Forgejo or Gitea (`platform`). Use it to tell whether a version-dependent tool will work: cancel_workflow_run needs Forgejo 16 or later and rerun_workflow Forgejo 17. If the instance can't be reached, instance_version says why instead of the call failing. Use get_current_user to check the token."
+        description = "Report this MCP server's name and version, the connected instance's URL and version, and whether it is Forgejo or Gitea (`platform`). Use it to tell whether a version-dependent tool will work: cancel_workflow_run needs Forgejo 16 or later and rerun_workflow Forgejo 17 (both in the actions toolset, off by default; see list_toolsets). If the instance can't be reached, instance_version says why instead of the call failing. Use get_current_user to check the token."
     )]
     async fn get_version(
         &self,
@@ -1157,7 +1157,7 @@ impl ForgejoMcp {
     #[tool(
         title = "List notifications",
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "List your notification threads, most recently updated first: unread only by default, read ones too with all=true. Each is slimmed to id, unread, repo, type (Issue, Pull, Commit or Repository), state, title, url and updated_at, with `total` giving the full count. One page at a time (page/limit, at most 50). Listing does not mark anything read, and this server has no tool that does. To read the thread behind one, use get_issue or get_pull_request on its repo and number."
+        description = "List your notification threads, most recently updated first: unread only by default, read ones too with all=true. Each is slimmed to id, unread, repo, type (Issue, Pull, Commit or Repository), state, title, url and updated_at, with `total` giving the full count. One page at a time (page/limit, at most 50). Listing does not mark anything read, and this server has no tool that does. To read the thread behind one, use get_issue (issues toolset) or get_pull_request (pull_requests toolset) on its repo and number; both sets are off by default and enable_toolset switches them on."
     )]
     async fn list_notifications(
         &self,
@@ -1368,7 +1368,7 @@ impl ForgejoMcp {
     #[tool(
         title = "List forges",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List the forges this server drives: each one's name (what forge_shop takes), URL, platform, whether a write token is configured and whether write mode is on for it. Also lists `counterparts`: every forge in the forges file, of any platform, with whether it has an export token (so migrate_repo can name it as source_shop) or a mirror token (so add_push_mirror can name it as target_shop). When the server drives several forges, every other tool needs forge_shop; when it drives one, forge_shop may be left out. Changes nothing and does not contact any forge."
+        description = "List the forges this server drives: each one's name (what forge_shop takes), URL, platform, whether a write token is configured and whether write mode is on for it. Also lists `counterparts`: every forge in the forges file, of any platform, with whether it has an export token (so migrate_repo can name it as source_shop) or a mirror token (so add_push_mirror, in the push_mirrors toolset, can name it as target_shop). When the server drives several forges, every other tool needs forge_shop; when it drives one, forge_shop may be left out. Changes nothing and does not contact any forge."
     )]
     async fn list_forges(&self) -> Result<CallToolResult, McpError> {
         let forges: Vec<_> = self.forges.shops.iter().map(Shop::write_status).collect();
